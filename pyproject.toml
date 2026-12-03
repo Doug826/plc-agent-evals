@@ -1,0 +1,43 @@
+[project]
+name = "plc-agent-evals"
+version = "0.1.0"
+description = "Evaluation system for an AI agent that writes IEC 61131-3 Structured Text, scored on the PLCWorld closed-loop benchmark."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "blark>=0.8.3",
+    "logfire>=6.1.0",
+    "pydantic-ai>=2.78.0",
+    "pydantic-evals>=2.78.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["sim", "agent", "evals", "analysis", "ci"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.pyright]
+pythonVersion = "3.11"
+typeCheckingMode = "standard"
+include = ["sim", "agent", "evals", "analysis", "ci", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "hypothesis>=6.170.27",
+    "pre-commit>=4.7.0",
+    "pyright>=1.1.414",
+    "pytest>=9.2.0",
+    "ruff>=0.17.6",
+]

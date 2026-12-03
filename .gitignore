@@ -1,0 +1,22 @@
+# Private plan and progress log
+notes/
+
+# Secrets: keep keys in .env, never in git
+.env
+.env.*
+!.env.example
+
+# PLCWorld outputs and local run data
+outputs/
+
+# Python and tooling
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.pyright/
+build/
+dist/
+*.egg-info/
+.DS_Store
