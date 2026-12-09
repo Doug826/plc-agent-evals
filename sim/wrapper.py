@@ -77,11 +77,15 @@ def _failure(raw: Mapping[str, Any]) -> tuple[str | None, list[str]]:
         failed = [str(x) for x in raw.get("failure_types") or []]
     verdict = raw.get("primary_verdict")
     reason: str | None = None
+    error = raw.get("error")
+    # A program error (profile violation, PLCWorld's scan watchdog for endless loops, ...)
+    # is the real cause; the oracle rules after it only say the task was not completed.
+    if isinstance(error, Mapping) and error.get("kind") == "model":
+        return f"model/{error.get('phase')}: {error.get('message')}", failed
     if isinstance(verdict, Mapping) and verdict.get("reason") not in (None, "passed"):
         reason = str(verdict.get("reason"))
     elif failed:
         reason = failed[0]
-    error = raw.get("error")
     if reason is None and isinstance(error, Mapping):
         reason = f"{error.get('kind')}/{error.get('phase')}: {error.get('message')}"
     return reason, failed

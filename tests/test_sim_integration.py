@@ -124,3 +124,18 @@ def test_official_index_out_of_range_is_runner_error(config: SimConfig) -> None:
     r = run("MAT-E01", 99, "PROGRAM Main\nEND_PROGRAM\n", config=config)
     assert r.status == "infra_error" and r.attempts == 1
     assert r.infra_reason is not None and r.infra_reason.startswith("runner_exception")
+
+
+def test_endless_loop_is_a_program_failure_not_infra(config: SimConfig) -> None:
+    """PLCWorld's scan watchdog catches endless loops as a model error, so they count as
+    failures in about a second rather than timing out as an infrastructure error."""
+    program = (FIXTURES / "mat_e01_program.st").read_text()
+    program = program.replace(
+        "Y2 := done;", "Y2 := done;\nWHILE TRUE DO\n    done := done;\nEND_WHILE;"
+    )
+    result = run("MAT-E01", 0, program, config=config)
+    assert result.status == "ok"
+    assert result.attempts == 1
+    assert result.task_success is False
+    assert result.failure_reason is not None
+    assert "Watchdog" in result.failure_reason
