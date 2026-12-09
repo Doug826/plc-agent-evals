@@ -1534,6 +1534,7 @@ source = { editable = "." }
 dependencies = [
     { name = "blark" },
     { name = "logfire" },
+    { name = "pydantic" },
     { name = "pydantic-ai" },
     { name = "pydantic-evals" },
 ]
@@ -1551,6 +1552,7 @@ dev = [
 requires-dist = [
     { name = "blark", specifier = ">=0.8.3" },
     { name = "logfire", specifier = ">=6.1.0" },
+    { name = "pydantic", specifier = ">=2.14.4" },
     { name = "pydantic-ai", specifier = ">=2.78.0" },
     { name = "pydantic-evals", specifier = ">=2.78.0" },
 ]

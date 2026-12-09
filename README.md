@@ -46,6 +46,22 @@ make check
 
 `make check` runs lint, type checks and tests. `make eval` is not implemented yet.
 
+## Running the simulator
+
+`sim.run(task_id, condition, program)` runs one Structured Text program against one PLCWorld condition and returns a grader-side `RunResult`. `condition` is an official condition index or a custom scenario dict in the same shape as the task's official scenarios. Custom scenarios are run by patching PLCWorld in memory in a separate process (`sim/_runner.py`); no PLCWorld files are changed.
+
+Settings come from environment variables:
+
+- `PLCWORLD_DIR`: the PLCWorld clone (default `../PLCWorld`)
+- `PLC_SIM_MODE`: `native` (system `python3` and `node`, default) or `docker` (`docker compose run --rm evaluator` from the PLCWorld folder, with this repo's `sim/` mounted read-only)
+- `PLC_SIM_TIMEOUT_S` (default 300) and `PLC_SIM_MAX_RETRIES` (default 2, transient infrastructure errors only)
+
+Integration tests run only when `PLCWORLD_DIR` is set:
+
+```sh
+PLCWORLD_DIR=../PLCWorld uv run pytest -m integration
+```
+
 ## Credits
 
 Built on [PLCWorld](https://github.com/yunji0516/PLCWorld), described in the [PLCWorld paper, arXiv:2610.02982](https://arxiv.org/abs/2610.02982). This project uses PLCWorld commit `85e3537` and is not an official PLCWorld project.

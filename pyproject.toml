@@ -7,6 +7,7 @@ requires-python = ">=3.11"
 dependencies = [
     "blark>=0.8.3",
     "logfire>=6.1.0",
+    "pydantic>=2.14.4",
     "pydantic-ai>=2.78.0",
     "pydantic-evals>=2.78.0",
 ]
@@ -32,6 +33,9 @@ include = ["sim", "agent", "evals", "analysis", "ci", "tests"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "integration: needs a PLCWorld clone at PLCWORLD_DIR (skipped when it is unset or missing)",
+]
 
 [dependency-groups]
 dev = [

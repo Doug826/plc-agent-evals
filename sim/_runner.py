@@ -1,0 +1,202 @@
+"""Run one PLCWorld condition in this process and print the result as JSON.
+
+This script runs under PLCWorld's own Python (system python3 natively, or the
+python3 inside PLCWorld's evaluator image), so it uses the standard library only
+and imports nothing from this repo.
+
+It reads one JSON request on stdin:
+
+    {
+      "plcworld_dir": "/path/to/PLCWorld",
+      "task_id": "MAT-E01",
+      "official_index": 0,          # or null when "scenario" is given
+      "scenario": null,             # or a dict shaped like the task's official scenarios
+      "program": "PROGRAM ... END_PROGRAM"
+    }
+
+and prints one JSON line on stdout: {"result": {...}} with the evaluator's
+result dict (stamped like evaluate.py does, plus trace_sha256), or
+{"runner_error": {...}} if the runner itself failed before a result existed.
+Anything the evaluator prints goes to stderr so stdout stays parseable.
+
+PLCWorld files are never modified. A custom scenario is run by patching the
+evaluator in memory, one index past the task's registered conditions:
+
+- common backend: the task's condition count is raised by one and
+  PlantPackage.load appends the custom scenario (written to a temp file) to the
+  task's scenario list;
+- priority backend: engine.evaluate.load returns the custom scenario at the new index;
+- motion backend: the implementation's load() returns the custom scenario at the
+  new index, and the wrapper's manifest re-check sees the raised count.
+
+One backend per process (PLCWorld's own rule), so each run gets a fresh process.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import hashlib
+import importlib
+import importlib.util
+import json
+import sys
+import tempfile
+import traceback
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any
+
+
+def _load_evaluate(evaluator_dir: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "plcworld_evaluate", evaluator_dir / "evaluate.py"
+    )
+    if spec is None or spec.loader is None:
+        raise RuntimeError("Cannot load PLCWorld evaluator/evaluate.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)  # defines functions only; main() is guarded
+    return module
+
+
+def _copy(scenario: dict[str, Any]) -> dict[str, Any]:
+    return json.loads(json.dumps(scenario))
+
+
+def _patch_common(backend: Any, task_id: str, scenario_file: Path) -> int:
+    task = backend.TASKS[task_id]
+    official = int(task["conditions"])
+    task["conditions"] = official + 1  # in memory only
+    backend.initialize(task["group"])  # puts the group's runtime on sys.path
+    plant_spec: Any = importlib.import_module("plant_spec")  # the group's own module
+    original_load = plant_spec.PlantPackage.load.__func__
+    path = str(scenario_file)
+
+    def patched_load(cls: Any, task_dir: Any) -> Any:
+        package = original_load(cls, task_dir)
+        scenarios = package.task.get("scenarios")
+        if scenarios is not None and len(scenarios) == official:
+            package.task["scenarios"] = [*scenarios, path]
+        return package
+
+    plant_spec.PlantPackage.load = classmethod(patched_load)
+    return official
+
+
+def _patch_priority(task_id: str, scenario: dict[str, Any]) -> int:
+    engine: Any = sys.modules["engine.evaluate"]
+    original = engine.load
+    official = len(json.loads((engine.HERE / "tasks" / task_id / "scenarios.json").read_text()))
+
+    def load(tid: str, index: int) -> Any:
+        if tid == task_id and index == official:
+            d, p, _ = original(tid, 0)
+            return d, p, _copy(scenario)
+        return original(tid, index)
+
+    engine.load = load
+    return official
+
+
+def _patch_motion(backend: Any, evaluator_dir: Path, task_id: str, scenario: dict[str, Any]) -> int:
+    manifest = json.loads((evaluator_dir / "motion" / "manifest.json").read_text())
+    row = {r["id"]: r for r in manifest["tasks"]}[task_id]
+    official = int(row["conditions"])
+    real_json = backend.json
+
+    # The motion wrapper re-reads its manifest on every call and range-checks the
+    # index; raise this task's count in the parsed copy only.
+    def loads(text: Any, *args: Any, **kwargs: Any) -> Any:
+        data = real_json.loads(text, *args, **kwargs)
+        if isinstance(data, dict) and str(data.get("version", "")).startswith("plcworld-motion/"):
+            for r in data.get("tasks", []):
+                if r.get("id") == task_id and r.get("conditions") == official:
+                    r["conditions"] = official + 1
+        return data
+
+    backend.json = SimpleNamespace(loads=loads, dumps=real_json.dumps, dump=real_json.dump)
+
+    impl: Any = importlib.import_module("dependencies." + row["implementation"] + ".evaluate")
+    original = impl.load
+
+    def load(directory: Any, index: int = 0) -> Any:
+        if Path(directory).name == task_id and index == official:
+            package, _ = original(directory, 0)
+            return package, _copy(scenario)
+        return original(directory, index)
+
+    impl.load = load
+    return official
+
+
+def run(request: dict[str, Any]) -> dict[str, Any]:
+    plcworld = Path(request["plcworld_dir"]).resolve()
+    evaluator_dir = plcworld / "evaluator"
+    task_id = str(request["task_id"])
+    official_index = request.get("official_index")
+    scenario: dict[str, Any] = request.get("scenario") or {}
+    if (official_index is None) == (request.get("scenario") is None):
+        raise ValueError("Give exactly one of official_index and scenario")
+
+    ev = _load_evaluate(evaluator_dir)
+    manifest = ev.read(evaluator_dir / "manifest.json")
+    rows = {r["id"]: r for r in manifest["tasks"]}
+    if task_id not in rows:
+        raise ValueError("Unknown task: " + task_id)
+    row = rows[task_id]
+    backend_name = row["backend"]
+    if official_index is not None and not 0 <= int(official_index) < int(row["conditions"]):
+        raise ValueError("Official index outside the task's registered range")
+
+    ev.verify()  # release seal: we change no files
+    with tempfile.TemporaryDirectory(prefix="plc-sim-") as tmp:
+        tmp_dir = Path(tmp)
+        program = (tmp_dir / "submission.st").resolve()
+        program.write_text(str(request["program"]), encoding="utf-8")
+
+        backend = ev.load_backend(backend_name)
+        if official_index is not None:
+            index = int(official_index)
+        elif backend_name == "common":
+            scenario_file = (tmp_dir / "custom-scenario.json").resolve()
+            scenario_file.write_text(json.dumps(scenario), encoding="utf-8")
+            index = _patch_common(backend, task_id, scenario_file)
+        elif backend_name == "priority":
+            index = _patch_priority(task_id, scenario)
+        elif backend_name == "motion":
+            index = _patch_motion(backend, evaluator_dir, task_id, scenario)
+        else:
+            raise ValueError("Unsupported backend: " + str(backend_name))
+
+        if backend_name == "common":
+            result, frames = backend.run_case(task_id, program, index)
+        else:
+            result = backend.evaluate(task_id, program, index, True)
+            frames = result.pop("frames", [])
+        ev.stamp(result, row)
+        raw = json.dumps(frames, ensure_ascii=False, separators=(",", ":")).encode()
+        result["trace_sha256"] = hashlib.sha256(raw).hexdigest()
+    ev.verify()
+    return result
+
+
+def main() -> None:
+    out = sys.stdout
+    try:
+        request = json.loads(sys.stdin.read())
+        with contextlib.redirect_stdout(sys.stderr):
+            result = run(request)
+        payload: dict[str, Any] = {"result": result}
+    except Exception as exc:  # report, never hide
+        payload = {
+            "runner_error": {
+                "type": type(exc).__name__,
+                "message": str(exc),
+                "traceback": traceback.format_exc(),
+            }
+        }
+    out.write(json.dumps(payload, ensure_ascii=False, default=str) + "\n")
+    out.flush()
+
+
+if __name__ == "__main__":
+    main()
