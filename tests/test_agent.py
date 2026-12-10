@@ -1,0 +1,417 @@
+"""Offline tests for agent variants A and B (pydantic-ai TestModel/FunctionModel).
+
+No API keys and no real model calls. PLCWorld's public inputs are faked in a
+temporary folder; the checker is a fake unless PLCWORLD_DIR is set (integration).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import CANARY, SYSTEM_TEXT, USER_TEXT
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from pydantic_ai.models.test import TestModel
+
+import sim
+from agent.config import AgentCaps, ModelPrice, cost_gbp
+from agent.core import CHECK_TOOL, REFUSED_NOTE, run_agent
+from agent.models import FinalAnswer, RunRecord
+from agent.public_inputs import PublicInputError, load_public_task
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+GOOD = "PROGRAM Main\nVAR\n    X10 : BOOL;\nEND_VAR\nEND_PROGRAM\n"
+BROKEN = "PROGRAM Main\nVAR\n    X10 : BOOL\nEND_VAR\nEND_PROGRAM\n"
+CAPS = AgentCaps(max_model_requests=6, max_repairs=2, max_output_tokens=1000, max_total_tokens=None)
+
+_DIR = os.environ.get("PLCWORLD_DIR")
+PLCWORLD = Path(_DIR).resolve() if _DIR else None
+needs_plcworld = pytest.mark.skipif(
+    PLCWORLD is None or not (PLCWORLD / "evaluator" / "evaluate.py").is_file(),
+    reason="PLCWORLD_DIR is not set or does not hold a PLCWorld clone",
+)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+class FakeChecker:
+    """Reports a line-3 error for any program containing 'X10 : BOOL\\n' (missing ';')."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def __call__(self, task_id: str, program: str) -> sim.CheckResult:
+        self.calls.append(program)
+        broken = "X10 : BOOL\n" in program
+        issues = (
+            [sim.CheckIssue(kind="local_parse_error", line=3, message="';' expected")]
+            if broken
+            else []
+        )
+        return sim.CheckResult(
+            task_id=task_id,
+            program_sha256=_sha(program.encode()),
+            ok=not broken,
+            issues=issues,
+        )
+
+
+def _caps(requests: int, repairs: int) -> AgentCaps:
+    return AgentCaps(
+        max_model_requests=requests,
+        max_repairs=repairs,
+        max_output_tokens=100,
+        max_total_tokens=None,
+    )
+
+
+def _all_text(messages: list[ModelMessage]) -> str:
+    chunks: list[str] = []
+    for m in messages:
+        if isinstance(m, ModelRequest):
+            for p in m.parts:
+                if isinstance(p, SystemPromptPart | UserPromptPart | ToolReturnPart):
+                    chunks.append(str(p.content))
+    return "\n".join(chunks)
+
+
+def _tool_returns(messages: list[ModelMessage]) -> list[Any]:
+    return [
+        p.content
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart) and p.tool_name == CHECK_TOOL
+    ]
+
+
+def _final(info: AgentInfo, program: str) -> ModelResponse:
+    args = {"program": program, "assumptions": ["a1"], "known_limits": [], "tested_conditions": []}
+    return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+
+def _check(code: str) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart(CHECK_TOOL, {"code": code})])
+
+
+# --- public inputs and prompt -------------------------------------------------
+
+
+def test_public_inputs_read_only_listed_files(fake_plcworld: Path) -> None:
+    task = load_public_task("MAT-E01", fake_plcworld)
+    assert task.system == SYSTEM_TEXT and task.user == USER_TEXT
+    assert CANARY not in task.system + task.user
+
+
+def test_public_inputs_reject_tampered_prompt(fake_plcworld: Path) -> None:
+    path = fake_plcworld / "inputs/tasks/material/easy/MAT-E01/st-generation.user.md"
+    path.write_text(USER_TEXT + CANARY)
+    with pytest.raises(PublicInputError, match="hash mismatch"):
+        load_public_task("MAT-E01", fake_plcworld)
+
+
+def test_public_inputs_unknown_task(fake_plcworld: Path) -> None:
+    with pytest.raises(PublicInputError, match="unknown task"):
+        load_public_task("MAT-X99", fake_plcworld)
+
+
+# --- variant A ----------------------------------------------------------------
+
+
+def test_variant_a_returns_program_in_one_request(fake_plcworld: Path) -> None:
+    seen: list[AgentInfo] = []
+    sent: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info)
+        sent.append(messages)
+        return _final(info, GOOD)
+
+    record, messages = run_agent(
+        "A",
+        "MAT-E01",
+        FunctionModel(model_fn, model_name="fake-a"),
+        seed=7,
+        temperature=0.0,
+        caps=CAPS,
+        plcworld_dir=fake_plcworld,
+        checker=FakeChecker(),
+    )
+    assert record.status == "ok"
+    assert record.final is not None and record.final.program == GOOD
+    assert record.final.assumptions == ["a1"] and record.final.tested_conditions == []
+    assert record.turns == 1 and record.tool_calls == 0 and record.checks == []
+    assert record.caps["max_model_requests"] == 1
+    assert len(seen) == 1 and seen[0].function_tools == []
+    settings = seen[0].model_settings or {}
+    assert settings.get("seed") == 7 and settings.get("temperature") == 0.0
+    assert settings.get("max_tokens") == 1000
+    text = _all_text(sent[0])
+    assert SYSTEM_TEXT.strip() in text and USER_TEXT.strip() in text
+    assert CANARY not in _all_text(messages)
+    assert CHECK_TOOL not in text
+
+
+def test_variant_a_with_test_model(fake_plcworld: Path) -> None:
+    model = TestModel(custom_output_args={"program": GOOD})
+    record, _ = run_agent("A", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=fake_plcworld)
+    assert record.status == "ok" and record.final is not None
+    assert record.final_program_sha256 == _sha(GOOD.encode())
+    assert record.final_matches_passing_check is None
+
+
+def test_variant_a_does_not_retry_bad_output(fake_plcworld: Path) -> None:
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, {"nope": 1})])
+
+    record, _ = run_agent(
+        "A", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS, plcworld_dir=fake_plcworld
+    )
+    assert calls == 1
+    assert record.status in ("output_error", "cap_exceeded") and record.final is None
+
+
+# --- variant B ----------------------------------------------------------------
+
+
+def test_variant_b_checks_repairs_and_stops(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+    infos: list[AgentInfo] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        infos.append(info)
+        returns = _tool_returns(messages)
+        if not returns:
+            return _check(BROKEN)
+        if not returns[-1]["ok"]:
+            return _check(GOOD)
+        return _final(info, GOOD)
+
+    record, messages = run_agent(
+        "B",
+        "MAT-E01",
+        FunctionModel(model_fn, model_name="fake-b"),
+        seed=3,
+        caps=CAPS,
+        plcworld_dir=fake_plcworld,
+        checker=checker,
+    )
+    assert record.status == "ok"
+    assert checker.calls == [BROKEN, GOOD]
+    assert [c.ok for c in record.checks] == [False, True]
+    assert [c.is_repair for c in record.checks] == [False, True]
+    assert record.repairs == 1 and record.tool_calls == 2 and record.turns == 3
+    assert record.final_matches_passing_check is True
+    assert record.model_ids == ["fake-b"]
+    assert [t.name for t in infos[0].function_tools] == [CHECK_TOOL]
+
+    first, second = _tool_returns(messages)
+    assert first == {
+        "ok": False,
+        "errors": [{"kind": "local_parse_error", "line": 3, "message": "';' expected"}],
+    }
+    assert second == {"ok": True, "errors": []}
+    assert CANARY not in _all_text(messages)
+    system = _all_text(messages)
+    assert "at most 2 times" in system and "6 model requests" in system
+
+
+def test_variant_b_repair_cap_refuses_further_checks(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _tool_returns(messages)
+        if returns and returns[-1].get("note"):
+            return _final(info, BROKEN)
+        return _check(BROKEN)
+
+    caps = AgentCaps(
+        max_model_requests=10, max_repairs=1, max_output_tokens=100, max_total_tokens=None
+    )
+    record, messages = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=caps,
+        plcworld_dir=fake_plcworld, checker=checker,
+    )  # fmt: skip
+    assert record.status == "ok"
+    assert len(checker.calls) == 2  # first check + one repair; the third is refused
+    assert [c.ran for c in record.checks] == [True, True, False]
+    assert record.repairs == 1
+    assert _tool_returns(messages)[-1] == {"ok": False, "errors": [], "note": REFUSED_NOTE}
+    assert record.final_matches_passing_check is False
+
+
+def test_variant_b_request_cap_ends_run(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _check(GOOD)  # never answers
+
+    caps = AgentCaps(
+        max_model_requests=3, max_repairs=5, max_output_tokens=100, max_total_tokens=None
+    )
+    record, _ = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=caps,
+        plcworld_dir=fake_plcworld, checker=checker,
+    )  # fmt: skip
+    assert record.status == "cap_exceeded"
+    assert record.turns == 3 and len(checker.calls) == 3
+    assert record.final_from_last_check and record.final is not None
+    assert record.final.program == GOOD
+
+
+def test_variant_b_check_unavailable(fake_plcworld: Path) -> None:
+    def broken_checker(task_id: str, program: str) -> sim.CheckResult:
+        raise sim.CheckUnavailable("node missing")
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _check(GOOD)
+
+    record, _ = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS,
+        plcworld_dir=fake_plcworld, checker=broken_checker,
+    )  # fmt: skip
+    assert record.status == "check_unavailable" and record.final is None
+
+
+def test_text_reply_is_not_accepted_as_answer(fake_plcworld: Path) -> None:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return ModelResponse(parts=[TextPart(GOOD)])
+
+    record, _ = run_agent(
+        "A", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS, plcworld_dir=fake_plcworld
+    )
+    assert record.status != "ok"
+
+
+# --- run record and cost ------------------------------------------------------
+
+
+def test_run_record_has_every_field(fake_plcworld: Path) -> None:
+    model = TestModel(custom_output_args={"program": GOOD})
+    record, _ = run_agent("A", "MAT-E01", model, seed=11, caps=CAPS, plcworld_dir=fake_plcworld)
+    data = json.loads(record.model_dump_json())
+    assert set(data) == set(RunRecord.model_fields)
+    for key in (
+        "git_commit",
+        "dataset_version",
+        "model",
+        "prompt_hash",
+        "seed",
+        "variant",
+        "task_id",
+        "turns",
+        "input_tokens",
+        "output_tokens",
+        "duration_s",
+        "final_program_sha256",
+    ):
+        assert data[key] is not None, key
+    assert data["dataset_version"] == "split-v1"
+    assert len(data["prompt_hash"]) == 64
+    assert data["seed"] == 11 and data["variant"] == "A" and data["task_id"] == "MAT-E01"
+    assert data["usage_reported"] is True
+    assert "cost_gbp" in data  # None until Doug sets real prices
+
+
+def test_prompt_hash_differs_by_variant(fake_plcworld: Path) -> None:
+    model = TestModel(custom_output_args={"program": GOOD}, call_tools=[])
+    a, _ = run_agent("A", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=fake_plcworld)
+    b, _ = run_agent(
+        "B", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=fake_plcworld, checker=FakeChecker()
+    )
+    assert a.prompt_hash != b.prompt_hash
+    assert a.user_sha256 == b.user_sha256
+
+
+def test_cost_from_price_table() -> None:
+    prices = {"openai:m": ModelPrice(Decimal("2"), Decimal("8"))}
+    assert cost_gbp("openai:m", 1_000_000, 500_000, True, prices) == Decimal("6")
+    assert cost_gbp("openai:m", 10, 10, False, prices) is None
+    assert cost_gbp("openai:other", 10, 10, True, prices) is None
+    assert cost_gbp("openai:m", 10, 10, True, {"openai:m": ModelPrice()}) is None
+
+
+def test_cost_recorded_when_price_set(fake_plcworld: Path) -> None:
+    model = TestModel(custom_output_args={"program": GOOD})
+    prices = {"test:test": ModelPrice(Decimal("1"), Decimal("1"))}
+    record, _ = run_agent(
+        "A", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=fake_plcworld, prices=prices
+    )
+    assert record.cost_gbp == Decimal(record.total_tokens) / Decimal(1_000_000)
+
+
+def test_final_answer_schema() -> None:
+    answer = FinalAnswer(program=GOOD)
+    assert answer.assumptions == [] and answer.known_limits == []
+    assert answer.tested_conditions == []
+
+
+# --- integration: real public inputs and the real gate -------------------------
+
+
+@pytest.mark.integration
+@needs_plcworld
+def test_real_prompt_has_no_scenario_content() -> None:
+    from sim.guard import _official_scenarios
+
+    assert PLCWORLD is not None
+    sent: list[list[ModelMessage]] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        sent.append(messages)
+        return _final(info, GOOD)
+
+    run_agent("A", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS, plcworld_dir=PLCWORLD)
+    text = _all_text(sent[0])
+    assert "PROGRAM Main" in text  # the declaration skeleton is in the public prompt
+    for scenario in _official_scenarios(PLCWORLD, "MAT-E01"):
+        assert f'"{scenario["id"]}"' not in text and scenario["id"] not in text
+    for word in ("stimulus", "parent_path", "mat_easy15_v1_e01", "scenarios/case_"):
+        assert word not in text
+
+
+@pytest.mark.integration
+@needs_plcworld
+def test_real_variant_b_repairs_with_gate() -> None:
+    assert PLCWORLD is not None
+    good = (FIXTURES / "mat_e01_program.st").read_text()
+    broken = good.replace("    X10 : BOOL;", "    X10 : BOOL", 1)
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        returns = _tool_returns(messages)
+        if not returns:
+            return _check(broken)
+        if not returns[-1]["ok"]:
+            return _check(good)
+        return _final(info, good)
+
+    record, messages = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS, plcworld_dir=PLCWORLD
+    )
+    assert record.status == "ok" and record.repairs == 1
+    first, second = _tool_returns(messages)
+    assert not first["ok"] and any(e.get("line") for e in first["errors"])
+    assert second == {"ok": True, "errors": []}
+    allowed = {"kind", "line", "name", "message"}
+    assert all(set(e) <= allowed for e in first["errors"])
