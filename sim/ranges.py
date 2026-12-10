@@ -5,90 +5,40 @@ shown to the agent, so they may only say what the public prompt already says.
 
 Paths are scenario keys joined with "/". A list is one value. A field with no rule
 is fixed: it must equal the value every official condition shares.
+
+The rule helpers live in sim/range_rules.py. MAT-E01 and MOT-E03 are here; the other
+dev tasks are in sim/ranges_material.py and sim/ranges_motion.py, merged below.
 """
 
 from __future__ import annotations
 
-import json
-import math
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import replace
 from typing import Any
 
-Rule = Callable[[Any], str | None]
+from sim.range_rules import (
+    Rule,
+    TaskRanges,
+    checked_by_consistency,
+    each,
+    number,
+    one_of,
+    permutation_of,
+)
+from sim.ranges_material import MATERIAL, MATERIAL_UNRESOLVED
+from sim.ranges_motion import MOTION, MOTION_UNRESOLVED
 
-
-def number(lo: float, hi: float, *, integer: bool = False) -> Rule:
-    kind = "a whole number" if integer else "a number"
-    message = f"must be {kind} from {lo} to {hi}"
-
-    def rule(value: Any) -> str | None:
-        if isinstance(value, bool) or not isinstance(value, int | float):
-            return message
-        if integer and not isinstance(value, int):
-            return message
-        if not math.isfinite(value) or not lo <= value <= hi:
-            return message
-        return None
-
-    return rule
-
-
-def one_of(*allowed: Any) -> Rule:
-    texts = {json.dumps(a, sort_keys=True) for a in allowed}
-    message = "must be one of: " + "; ".join(json.dumps(a) for a in allowed)
-
-    def rule(value: Any) -> str | None:
-        return None if json.dumps(value, sort_keys=True) in texts else message
-
-    return rule
-
-
-def each(item: Rule, *, length: int | None = None) -> Rule:
-    def rule(value: Any) -> str | None:
-        if not isinstance(value, list):
-            return "must be a list"
-        if length is not None and len(value) != length:
-            return f"must have exactly {length} elements"
-        for element in value:
-            problem = item(element)
-            if problem:
-                return "each element " + problem
-        return None
-
-    return rule
-
-
-def permutation_of(values: Sequence[Any]) -> Rule:
-    wanted = sorted(json.dumps(v, sort_keys=True) for v in values)
-    message = "must be a reordering of " + json.dumps(list(values))
-
-    def rule(value: Any) -> str | None:
-        if not isinstance(value, list):
-            return message
-        got = sorted(json.dumps(v, sort_keys=True) for v in value)
-        return None if got == wanted else message
-
-    return rule
-
-
-def checked_by_consistency(value: Any) -> str | None:
-    """Marks a field that the task's `consistency` function checks instead."""
-    return None
-
-
-@dataclass(frozen=True)
-class TaskRanges:
-    rules: Mapping[str, Rule]
-    # Whole-scenario check for fields that must agree with each other.
-    consistency: Callable[[Mapping[str, Any]], str | None] | None = None
-    # Fills fields that follow from the agent's values (marked checked_by_consistency),
-    # so the agent never has to write them. Edits the scenario in place.
-    derive: Callable[[dict[str, Any]], None] | None = None
-
-    def settable(self) -> list[str]:
-        """The paths the agent sets itself: every rule except derived fields."""
-        return sorted(p for p, r in self.rules.items() if r is not checked_by_consistency)
+__all__ = [
+    "RANGES",
+    "UNRESOLVED",
+    "Rule",
+    "TaskRanges",
+    "checked_by_consistency",
+    "each",
+    "number",
+    "one_of",
+    "permutation_of",
+]
 
 
 def _mat_e01_start_agrees(scenario: Mapping[str, Any]) -> str | None:
@@ -156,3 +106,23 @@ RANGES: dict[str, TaskRanges] = {
         derive=_mat_e01_stimulus,
     ),
 }
+RANGES.update(MATERIAL)
+RANGES.update(MOTION)
+
+# Fields that vary between a task's official conditions but whose range the public
+# prompt does not state: {task_id: [paths]}. Variant C must not offer these tasks
+# until Doug decides each field.
+UNRESOLVED: dict[str, list[str]] = {**MATERIAL_UNRESOLVED, **MOTION_UNRESOLVED}
+
+
+def _not_available(scenario: Mapping[str, Any]) -> str | None:
+    return "custom conditions are not available for this task yet"
+
+
+# Fail closed on every unresolved task. Where the unresolved field is in every
+# official condition, check_condition already refuses (missing field, or a varying
+# field without a rule). Where it is optional (MAT-H01, H02, H05, H06, H07), the
+# condition would otherwise run silently on the task's default, so reject it here.
+# The task's own consistency check comes back when it leaves UNRESOLVED.
+for _task_id in UNRESOLVED:
+    RANGES[_task_id] = replace(RANGES[_task_id], consistency=_not_available)
