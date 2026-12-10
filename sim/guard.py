@@ -1,55 +1,244 @@
-"""Hidden-condition guard for the agent's simulate tool. Doug writes both functions.
+"""Hidden-condition guard for the agent's simulate tool.
 
-sim.run() is the grader-side runner and does not call the guard. The future
-simulate tool must call check_condition() before sim.run() and filter_for_agent()
-on what comes back, and must never hand the agent a RunResult or its raw dict.
+The simulate tool must do exactly this, and never hand the agent a RunResult:
+
+    scenario = with_neutral_id(agent_scenario)
+    check_condition(task_id, scenario)       # raises ConditionRejected
+    result = sim.run(task_id, scenario, program)
+    return filter_for_agent(result)
+
+An exact copy of an official condition is accepted like any other in-range
+condition: rejecting it would tell the agent it had found one.
 """
 
 from __future__ import annotations
 
+import functools
+import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
+from sim.config import SimConfig
 from sim.models import RunResult
+from sim.ranges import RANGES
+
+# Results copy the scenario id back (the "scenario" field on motion and priority
+# results), so every custom condition runs under this one.
+NEUTRAL_ID = "agent_condition"
 
 
-def check_condition(task_id: str, scenario: Mapping[str, Any]) -> None:
-    """Reject a scenario the agent may not run. TO BE WRITTEN BY DOUG.
+class GuardError(Exception):
+    pass
 
-    Raise on any violation; return None when the scenario is allowed. Findings so
-    far that this must cover:
 
-    - Custom conditions only. Never accept an official condition index, an official
-      scenario ID, or anything that selects an official (hidden) condition.
-    - Values must lie inside the task's published ranges. PLCWorld gives the ranges
-      in prose only, so this needs a per-task check (a table written by hand per task).
-    - Every key an official scenario of this task has must be present. A missing key
-      (e.g. start_ms on the priority backend) crashes the run as a non-transient
-      infrastructure error (metric_eligible false / KeyError).
-    - Give the scenario a neutral id before running, because results copy the
-      scenario id back (e.g. the "scenario" field on motion and priority results).
+class ConditionRejected(GuardError):
+    """The agent's condition is not allowed. The message is safe to show the agent."""
+
+
+class GuardSetupError(GuardError):
+    """The guard cannot do its job. Not the agent's fault: never show it the message,
+    and do not count the call against its attempt cap."""
+
+
+def with_neutral_id(scenario: Mapping[str, Any]) -> dict[str, Any]:
+    return {**scenario, "id": NEUTRAL_ID}
+
+
+def _read(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@functools.lru_cache(maxsize=256)
+def _official_scenarios(plcworld_dir: Path, task_id: str) -> tuple[dict[str, Any], ...]:
+    ev = plcworld_dir / "evaluator"
+    try:
+        rows = {r["id"]: r for r in _read(ev / "manifest.json")["tasks"]}
+        row = rows[task_id]
+        if row["backend"] == "common":
+            task = {r["id"]: r for r in _read(ev / "common" / "manifest.json")["tasks"]}[task_id]
+            package = task.get("legacy_package", task["package"])
+            task_dir = ev / "common" / "groups" / task["group"] / "runtime" / package
+            scenarios = [
+                _read(task_dir / rel) for rel in _read(task_dir / "task.json")["scenarios"]
+            ]
+        elif row["backend"] == "priority":
+            path = ev / "priority" / "runtime" / "engine" / "tasks" / task_id / "scenarios.json"
+            scenarios = _read(path)
+        elif row["backend"] == "motion":
+            motion = {r["id"]: r for r in _read(ev / "motion" / "manifest.json")["tasks"]}
+            scenarios = _read(ev / "motion" / motion[task_id]["package"] / "scenarios.json")
+        else:
+            raise GuardSetupError(f"{task_id}: unsupported backend {row['backend']!r}")
+    except (OSError, KeyError, ValueError) as exc:
+        raise GuardSetupError(
+            f"{task_id}: cannot read official scenarios: {type(exc).__name__}: {exc}"
+        ) from exc
+    if len(scenarios) != int(row["conditions"]) or not scenarios:
+        raise GuardSetupError(f"{task_id}: scenario count does not match the manifest")
+    return tuple(scenarios)
+
+
+def _walk(scenario: Mapping[str, Any]) -> tuple[dict[str, Any], set[str]]:
+    """Flatten to (leaves, containers), paths joined with "/". Lists are leaves."""
+    leaves: dict[str, Any] = {}
+    containers: set[str] = set()
+
+    def visit(value: Any, path: str) -> None:
+        if isinstance(value, dict):
+            if path:
+                containers.add(path)
+            for key, child in value.items():
+                if not isinstance(key, str) or "/" in key or not key:
+                    raise ConditionRejected("field names must be plain text without '/'")
+                visit(child, f"{path}/{key}" if path else key)
+        else:
+            leaves[path] = value
+
+    visit(scenario, "")
+    return leaves, containers
+
+
+def _text(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+_VARIES = object()
+
+
+@functools.lru_cache(maxsize=256)
+def _shape(
+    plcworld_dir: Path, task_id: str
+) -> tuple[frozenset[str], frozenset[str], dict[str, Any]]:
+    """(required, known, fixed) from the official scenarios.
+
+    required: paths every official has (a missing one can crash the run).
+    fixed: leaf path -> the one value all officials share, or _VARIES.
     """
-    raise NotImplementedError(
-        "check_condition is Doug's to write (CLAUDE.md: Parts Doug writes himself)"
-    )
+    walked = [_walk(s) for s in _official_scenarios(plcworld_dir, task_id)]
+    path_sets = [set(leaves) | containers for leaves, containers in walked]
+    required = frozenset(set.intersection(*path_sets))
+    known = frozenset(set.union(*path_sets))
+    fixed: dict[str, Any] = {}
+    for path in set().union(*(leaves for leaves, _ in walked)):
+        values = {_text(leaves[path]) if path in leaves else None for leaves, _ in walked}
+        fixed[path] = values.pop() if len(values) == 1 else _VARIES
+    return required, known, fixed
+
+
+def check_condition(
+    task_id: str, scenario: Mapping[str, Any], *, config: SimConfig | None = None
+) -> None:
+    """Raise unless the agent may simulate `scenario` on `task_id`.
+
+    Fails closed: a task with no RANGES entry, or a field that varies between
+    official conditions but has no rule, is a GuardSetupError.
+    """
+    if not isinstance(scenario, Mapping):
+        raise ConditionRejected("A condition must be an object of values, not an index or a name.")
+    try:
+        plain = json.loads(json.dumps(dict(scenario), allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ConditionRejected("A condition must be plain JSON values.") from exc
+    if plain.get("id") != NEUTRAL_ID:
+        raise GuardSetupError("simulate must call with_neutral_id() before check_condition()")
+
+    ranges = RANGES.get(task_id)
+    if ranges is None:
+        raise GuardSetupError(f"{task_id}: no ranges registered in sim/ranges.py")
+
+    plcworld_dir = (config or SimConfig.from_env()).plcworld_dir
+    required, known, fixed = _shape(plcworld_dir, task_id)
+    leaves, containers = _walk(plain)
+
+    missing = sorted(required - (set(leaves) | containers))
+    if missing:
+        raise ConditionRejected("Missing fields: " + ", ".join(missing))
+
+    for path in sorted(containers):
+        if path not in known or path in fixed:
+            raise ConditionRejected(f"{path}: not an object field of this task's conditions")
+
+    for path, value in sorted(leaves.items()):
+        if path == "id":
+            continue
+        rule = ranges.rules.get(path)
+        if rule is not None:
+            problem = rule(value)
+            if problem:
+                raise ConditionRejected(f"{path} {problem}")
+            continue
+        if path not in fixed:
+            raise ConditionRejected(f"{path}: not a field of this task's conditions")
+        if fixed[path] is _VARIES:
+            raise GuardSetupError(
+                f"{task_id}: {path} varies between official conditions but has no rule"
+            )
+        if _text(value) != fixed[path]:
+            # Never say what the fixed value is.
+            raise ConditionRejected(f"{path} is fixed for this task and cannot be changed")
+
+    if ranges.consistency is not None:
+        problem = ranges.consistency(plain)
+        if problem:
+            raise ConditionRejected(problem)
+
+
+# Only reasons every task's public prompt already states as a requirement. Any
+# other reason is a task-specific oracle rule name and is never passed on.
+_PUBLIC_PROBLEMS: dict[str, str] = {
+    "no_completion": "not_completed_in_time",
+    "completion_deadline_missed": "not_completed_in_time",
+    "false_completion": "completion_claimed_wrongly",
+    "premature_completion": "completion_claimed_wrongly",
+    "result_not_held": "result_not_held",
+    "completion_not_held": "result_not_held",
+    "operation_without_request": "acted_before_request",
+    "motion_before_request": "acted_before_request",
+}
+
+_MAX_PROGRAM_ERROR_CHARS = 600
 
 
 def filter_for_agent(result: RunResult) -> dict[str, Any]:
-    """Return only what the agent may see from a run. TO BE WRITTEN BY DOUG.
+    """Return the only things the agent may see from a run of its own condition."""
+    if result.condition_kind != "custom":
+        raise GuardError("refusing to show the agent a result for an official condition")
 
-    Requirements from today's findings:
+    if result.status != "ok":
+        return {
+            "status": "could_not_run",
+            "message": "The simulator could not run this condition. Try again.",
+        }
 
-    - Drop scenario_index and elapsed_seconds, and anything else that reveals the
-      condition was custom or which official condition it matches.
-    - Drop trace_sha256, frames, final_state and events: these identify an exact
-      copy of an official condition.
-    - Never return oracle rules (oracle_rules, failed rule IDs) or verdict evidence
-      (raw_check, primary_verdict). Decide deliberately how much of failure_reason
-      and failure_types the agent gets.
-    - Never return infra details that leak evaluator internals; report an
-      infra_error to the agent as a plain "could not run, try again" at most.
-    - Build the output from an allow-list of fields, not by deleting from raw.
-    """
-    raise NotImplementedError(
-        "filter_for_agent is Doug's to write (CLAUDE.md: Parts Doug writes himself)"
-    )
+    passed = result.task_success is True and result.safety_violation is not True
+    out: dict[str, Any] = {
+        "status": "ran",
+        "task_success": result.task_success,
+        "safety_violation": result.safety_violation,
+        "outcome": "passed" if passed else "failed",
+        "problems": [],
+    }
+
+    # The one thing copied from raw: an error in the agent's own program
+    # (parse error, profile violation, endless-loop watchdog).
+    error = (result.raw or {}).get("error")
+    if isinstance(error, Mapping) and error.get("kind") == "model":
+        text = f"{error.get('phase')}: {error.get('message')}"
+        out["outcome"] = "program_error"
+        out["program_error"] = text[:_MAX_PROGRAM_ERROR_CHARS]
+        return out
+
+    if passed:
+        return out
+
+    problems: set[str] = set()
+    for reason in [result.failure_reason, *result.failed_rules]:
+        if reason in _PUBLIC_PROBLEMS:
+            problems.add(_PUBLIC_PROBLEMS[reason])
+    if result.safety_violation:
+        problems.add("safety_requirement_violated")
+    if not problems:
+        problems.add("task_requirement_not_met")
+    out["problems"] = sorted(problems)
+    return out

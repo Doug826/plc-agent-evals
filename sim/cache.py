@@ -6,6 +6,8 @@ computes a key when a real cache (anything other than NullCache) is passed.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping
 from typing import Any, Protocol
 
@@ -28,22 +30,68 @@ class NullCache:
         return None
 
 
-def cache_key(program: str, task_id: str, condition: int | Mapping[str, Any]) -> str:
-    """Return the cache key for one run. TO BE WRITTEN BY DOUG.
+CACHE_SCHEMA = 1
+DATASET_VERSION = "split-v1"
 
-    Requirements:
 
-    - A hash (e.g. sha256 hex) over the program text, the task ID and the condition.
-    - Condition: the official index for official conditions; for a custom scenario,
-      a canonical serialisation (sorted keys, fixed separators) so equal dicts give
-      equal keys. Official index 0 and a custom copy of condition 0 must not share
-      a key (their raw results differ in scenario_index).
-    - Include the dataset version and the PLCWorld version (commit and/or the
-      evaluator integration version), so a new release or split never serves stale
-      results.
-    - Decide and document whether the program is hashed as given or normalised
-      (line endings, trailing whitespace); hashing as given is the safe default.
-    - Never cache an infra_error: run() already only calls put() for status "ok",
-      but the cache itself should refuse one too.
+def _canonical(value: Any) -> str:
+    return json.dumps(
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
+    )
+
+
+def _plcworld_version() -> str:
+    # Imported here because sim.wrapper imports this module.
+    from sim.config import SimConfig
+    from sim.wrapper import plcworld_commit
+
+    commit = plcworld_commit(SimConfig.from_env())
+    if not commit:
+        raise RuntimeError(
+            "cache_key needs the PLCWorld commit: set PLCWORLD_COMMIT or point "
+            "PLCWORLD_DIR at a git clone. Refusing to make a key without it."
+        )
+    return commit
+
+
+def cache_key(
+    program: str,
+    task_id: str,
+    condition: int | Mapping[str, Any],
+    *,
+    plcworld_version: str | None = None,
+    dataset_version: str = DATASET_VERSION,
+) -> str:
+    """Return the sha256 hex cache key for one run.
+
+    The program is hashed exactly as given (no whitespace normalising).
     """
-    raise NotImplementedError("cache_key is Doug's to write (CLAUDE.md: Parts Doug writes himself)")
+    if not isinstance(program, str) or not isinstance(task_id, str):
+        raise TypeError("program and task_id must be str")
+    if isinstance(condition, bool):  # bool is an int in Python; True is not index 1
+        raise TypeError("condition must be an official index (int) or a scenario dict")
+    if isinstance(condition, int):
+        if condition < 0:
+            raise ValueError("an official condition index cannot be negative")
+        # Tagged by kind so official index 0 and a custom copy of it never share a key.
+        cond: dict[str, Any] = {"kind": "official", "index": condition}
+    elif isinstance(condition, Mapping):
+        try:
+            scenario = json.loads(_canonical(dict(condition)))
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"a custom scenario must be plain JSON: {exc}") from exc
+        cond = {"kind": "custom", "scenario": scenario}
+    else:
+        raise TypeError("condition must be an official index (int) or a scenario dict")
+
+    # Hashed as one JSON object: gluing strings together would let different
+    # inputs collide ("AB" + "C" == "A" + "BC").
+    payload = {
+        "schema": CACHE_SCHEMA,
+        "dataset": dataset_version,
+        "plcworld": plcworld_version or _plcworld_version(),
+        "task": task_id,
+        "condition": cond,
+        "program_sha256": hashlib.sha256(program.encode("utf-8")).hexdigest(),
+    }
+    return hashlib.sha256(_canonical(payload).encode("utf-8")).hexdigest()

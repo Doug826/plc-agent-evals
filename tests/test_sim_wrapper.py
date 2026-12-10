@@ -10,8 +10,7 @@ from typing import Any
 import pytest
 
 import sim.wrapper
-from sim import guard
-from sim.cache import NullCache, cache_key
+from sim.cache import NullCache
 from sim.config import SimConfig
 from sim.executor import ExecOutcome, SubprocessExecutor, docker_command, parse_runner_output
 from sim.models import RunResult
@@ -232,18 +231,6 @@ def test_null_cache_does_not_compute_key() -> None:
     assert (
         run("MAT-E01", 0, PROGRAM, config=CONFIG, cache=NullCache(), executor=fake).status == "ok"
     )
-
-
-def test_doug_stubs_are_not_implemented() -> None:
-    with pytest.raises(NotImplementedError):
-        cache_key(PROGRAM, "MAT-E01", 0)
-    with pytest.raises(NotImplementedError):
-        guard.check_condition("MAT-E01", {})
-    r = run(
-        "MAT-E01", 0, PROGRAM, config=CONFIG, executor=FakeExecutor([ExecOutcome(result=OK_RESULT)])
-    )
-    with pytest.raises(NotImplementedError):
-        guard.filter_for_agent(r)
 
 
 def test_classify() -> None:
