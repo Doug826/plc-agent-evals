@@ -69,7 +69,12 @@ def _mat_e01_stimulus(scenario: dict[str, Any]) -> None:
 # MOT-E03's prompt: the axis "is already moving in the disclosed direction and speed",
 # with an acceleration limit of 6000 mm/s^2. Each field can be in range while the
 # combination is impossible (moving away from the limit, or too close to stop).
-_MOT_E03_ACCEL_LIMIT = 6000.0
+# The deceleration command D20 is capped at 400000 x0.01 mm/s^2 ("Permitted commands /
+# command | [0, 400000]"), so at most 4000 mm/s^2 can be requested. The axis also coasts
+# until it can brake: "X10 is maintained from scan 3" at a 10 ms scan, plus one scan for
+# the command to take effect, so 40 ms at the initial speed.
+_MOT_E03_DECEL = 4000.0
+_MOT_E03_COAST_S = 0.04
 
 
 def _mot_e03_can_stop(scenario: Mapping[str, Any]) -> str | None:
@@ -78,10 +83,10 @@ def _mot_e03_can_stop(scenario: Mapping[str, Any]) -> str | None:
     gap = limit - s
     if v == 0 or gap == 0 or (gap > 0) != (v > 0):
         return "initial/s_velocity must be moving the axis towards initial/limit"
-    if abs(gap) <= v * v / (2 * _MOT_E03_ACCEL_LIMIT):
+    if abs(gap) <= abs(v) * _MOT_E03_COAST_S + v * v / (2 * _MOT_E03_DECEL):
         return (
-            "initial/limit must be far enough ahead to stop within the acceleration "
-            "limit of 6000 mm/s^2"
+            "initial/limit must be far enough ahead to stop: the axis keeps moving "
+            "until X10 at scan 3, and the deceleration command is at most 4000 mm/s^2"
         )
     return None
 

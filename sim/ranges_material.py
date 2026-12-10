@@ -82,6 +82,14 @@ def _mat_m15_one_disturbance(scenario: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _mat_h09_stock(scenario: Mapping[str, Any]) -> str | None:
+    # prompt: "Initial liquid stock is 540 mL", so all six goals together must fit.
+    goals = scenario["parameters"].get("goals")  # optional in official conditions
+    if goals is not None and sum(goals) > 540:
+        return "parameters/goals must add up to at most the 540 mL initial stock"
+    return None
+
+
 MATERIAL: dict[str, TaskRanges] = {
     # ---------------------------------------------------------------- MAT-E02
     # UNRESOLVED: parameters/start_scan. The prompt gives no start time; nearby it says
@@ -283,6 +291,7 @@ MATERIAL: dict[str, TaskRanges] = {
             # prompt: "Supply hose transfer delay1-1.8 s"
             "parameters/hose_seconds": number(1, 1.8),
         },
+        consistency=_mat_h09_stock,
     ),
     # ---------------------------------------------------------------- MAT-M01
     "MAT-M01": TaskRanges(

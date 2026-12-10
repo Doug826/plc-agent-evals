@@ -36,6 +36,15 @@ def _mot_e12_retract_only(scenario: Mapping[str, Any]) -> str | None:
 # aux, arrival ms, deadline ms, cancel after ms), but nothing for a request's id or for
 # how many requests there are, so `jobs` is UNRESOLVED on every one of them.
 
+
+def _mot_e14_swaying(scenario: Mapping[str, Any]) -> str | None:
+    # prompt: "the empty hook is swaying", so it cannot start at rest and centred.
+    initial = scenario["initial"]
+    if initial["c"] == 0 and initial["c_velocity"] == 0:
+        return "initial/c and initial/c_velocity cannot both be 0: the hook is swaying"
+    return None
+
+
 MOTION: dict[str, TaskRanges] = {
     # ---------------------------------------------------------------- MOT-E07
     "MOT-E07": TaskRanges(
@@ -93,6 +102,7 @@ MOTION: dict[str, TaskRanges] = {
             # (public_spec.json gives min 0.0, so not restricted to whole numbers)
             "initial/c_velocity": number(0, 8),
         },
+        consistency=_mot_e14_swaying,
     ),
     # ---------------------------------------------------------------- MOT-H01
     # UNRESOLVED: jobs. Stated per request: "Per-request lane | 0 to 1", "target | 90
@@ -338,7 +348,8 @@ MOTION: dict[str, TaskRanges] = {
             # prompt "operating ranges": "request domains / first | [180, 195]"
             "request/first": number(180, 195, integer=True),
             # prompt "operating ranges": "request domains / lane | [40, 100]"
-            "request/lane": number(40, 100, integer=True),
+            # prompt: "the base has two grooves Z=40 and 100", so a set, not an interval
+            "request/lane": number_in(40, 100),
             # prompt "operating ranges": "request domains / second | [400, 420]"
             "request/second": number(400, 420, integer=True),
         },

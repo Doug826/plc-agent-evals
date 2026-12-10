@@ -325,3 +325,33 @@ def test_built_copy_scores_exactly_like_the_official_run() -> None:
     assert custom.task_success == official.task_success
     assert custom.trace_sha256 == official.trace_sha256
     assert guard.filter_for_agent(custom)["outcome"] == "passed"
+
+
+# ---------- fixes from the independent range reviews ----------
+
+
+def test_mot_e03_check_includes_coast_and_command_cap() -> None:
+    consistency = RANGES["MOT-E03"].consistency
+    assert consistency is not None
+    # 800 mm/s: 32 mm coasting + 80 mm braking at 4000 mm/s^2 = 112 mm needed.
+    assert consistency({"initial": {"s": -340, "s_velocity": 800, "limit": -230}})
+    assert consistency({"initial": {"s": -350, "s_velocity": 800, "limit": -230}}) is None
+
+
+def test_mot_m19_lane_is_one_of_the_two_grooves() -> None:
+    lane = RANGES["MOT-M19"].rules["request/lane"]
+    assert lane(40) is None and lane(100) is None and lane(70)
+
+
+def test_mot_e14_hook_must_be_swaying() -> None:
+    consistency = RANGES["MOT-E14"].consistency
+    assert consistency is not None
+    assert consistency({"initial": {"c": 0, "c_velocity": 0}})
+    assert consistency({"initial": {"c": 0, "c_velocity": 2.5}}) is None
+
+
+def test_mat_h09_goals_fit_the_stock() -> None:
+    consistency = RANGES["MAT-H09"].consistency
+    assert consistency is not None
+    assert consistency({"parameters": {"goals": [95] * 6}})
+    assert consistency({"parameters": {"goals": [90] * 6}}) is None
