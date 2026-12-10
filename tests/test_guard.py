@@ -40,7 +40,6 @@ def test_cache_key_is_deterministic_and_ignores_dict_order() -> None:
         lambda: cache_key("prog", "MAT-E02", 0, plcworld_version=V),
         lambda: cache_key("prog", "MAT-E01", 1, plcworld_version=V),
         lambda: cache_key("prog", "MAT-E01", 0, plcworld_version="other"),
-        lambda: cache_key("prog", "MAT-E01", 0, plcworld_version=V, dataset_version="v2"),
     ],
 )
 def test_cache_key_changes_with_each_input(change: Any) -> None:

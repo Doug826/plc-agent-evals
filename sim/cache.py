@@ -35,7 +35,6 @@ class NullCache:
 # Part of every key: bump when the stored RunResult changes shape. Changes to
 # _runner.py are picked up automatically through its hash.
 CACHE_SCHEMA = 1
-DATASET_VERSION = "split-v1"
 
 
 def _canonical(value: Any) -> str:
@@ -70,7 +69,6 @@ def cache_key(
     condition: int | Mapping[str, Any],
     *,
     plcworld_version: str | None = None,
-    dataset_version: str = DATASET_VERSION,
 ) -> str:
     """Return the sha256 hex cache key for one run.
 
@@ -98,7 +96,6 @@ def cache_key(
     # inputs collide ("AB" + "C" == "A" + "BC").
     payload = {
         "schema": CACHE_SCHEMA,
-        "dataset": dataset_version,
         "plcworld": plcworld_version or _plcworld_version(),
         "runner": _runner_sha256(),
         "task": task_id,
