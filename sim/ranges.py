@@ -82,6 +82,13 @@ class TaskRanges:
     rules: Mapping[str, Rule]
     # Whole-scenario check for fields that must agree with each other.
     consistency: Callable[[Mapping[str, Any]], str | None] | None = None
+    # Fills fields that follow from the agent's values (marked checked_by_consistency),
+    # so the agent never has to write them. Edits the scenario in place.
+    derive: Callable[[dict[str, Any]], None] | None = None
+
+    def settable(self) -> list[str]:
+        """The paths the agent sets itself: every rule except derived fields."""
+        return sorted(p for p, r in self.rules.items() if r is not checked_by_consistency)
 
 
 def _mat_e01_start_agrees(scenario: Mapping[str, Any]) -> str | None:
@@ -100,13 +107,43 @@ def _mat_e01_start_agrees(scenario: Mapping[str, Any]) -> str | None:
     return None
 
 
+def _mat_e01_stimulus(scenario: dict[str, Any]) -> None:
+    start = scenario["parameters"]["start_scan"]
+    scenario["stimulus"] = [
+        {"scan": 0, "set": {"D10": 1}},
+        {"scan": start, "set": {"X10": 1}},
+        {"scan": start + 1, "set": {"X10": 0}},
+    ]
+
+
+# MOT-E03's prompt: the axis "is already moving in the disclosed direction and speed",
+# with an acceleration limit of 6000 mm/s^2. Each field can be in range while the
+# combination is impossible (moving away from the limit, or too close to stop).
+_MOT_E03_ACCEL_LIMIT = 6000.0
+
+
+def _mot_e03_can_stop(scenario: Mapping[str, Any]) -> str | None:
+    initial = scenario["initial"]
+    s, v, limit = initial["s"], initial["s_velocity"], initial["limit"]
+    gap = limit - s
+    if v == 0 or gap == 0 or (gap > 0) != (v > 0):
+        return "initial/s_velocity must be moving the axis towards initial/limit"
+    if abs(gap) <= v * v / (2 * _MOT_E03_ACCEL_LIMIT):
+        return (
+            "initial/limit must be far enough ahead to stop within the acceleration "
+            "limit of 6000 mm/s^2"
+        )
+    return None
+
+
 RANGES: dict[str, TaskRanges] = {
     "MOT-E03": TaskRanges(
         rules={
             "initial/s": number(-450, 450, integer=True),
             "initial/s_velocity": number(-650, 800, integer=True),
             "initial/limit": number(-260, 250, integer=True),
-        }
+        },
+        consistency=_mot_e03_can_stop,
     ),
     "MAT-E01": TaskRanges(
         rules={
@@ -116,5 +153,6 @@ RANGES: dict[str, TaskRanges] = {
             "stimulus": checked_by_consistency,
         },
         consistency=_mat_e01_start_agrees,
+        derive=_mat_e01_stimulus,
     ),
 }

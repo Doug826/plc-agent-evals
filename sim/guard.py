@@ -2,10 +2,14 @@
 
 The simulate tool must do exactly this, and never hand the agent a RunResult:
 
-    scenario = with_neutral_id(agent_scenario)
-    check_condition(task_id, scenario)       # raises ConditionRejected
+    scenario = build_condition(task_id, agent_values)   # raises ConditionRejected
+    check_condition(task_id, scenario)                  # raises ConditionRejected
     result = sim.run(task_id, scenario, program)
     return filter_for_agent(result)
+
+The agent sends only the values it may set (RANGES[task].settable()), as
+{"path/to/field": value}. build_condition fills every other field from the values
+all official conditions share, so the agent never needs, or sees, a template.
 
 An exact copy of an official condition is accepted like any other in-range
 condition: rejecting it would tell the agent it had found one.
@@ -124,6 +128,61 @@ def _shape(
         values = {_text(leaves[path]) if path in leaves else None for leaves, _ in walked}
         fixed[path] = values.pop() if len(values) == 1 else _VARIES
     return required, known, fixed
+
+
+def build_condition(
+    task_id: str, values: Mapping[str, Any], *, config: SimConfig | None = None
+) -> dict[str, Any]:
+    """Turn the agent's values into a full scenario for check_condition and sim.run.
+
+    Every settable field must be given (no defaults: a default would be an official
+    value). Fields all officials share are copied in; derived fields are filled by
+    the task's derive hook; the id is the neutral one.
+    """
+    if not isinstance(values, Mapping):
+        raise ConditionRejected("A condition must be an object of field paths to values.")
+    try:
+        plain = json.loads(json.dumps(dict(values), allow_nan=False))
+    except (TypeError, ValueError) as exc:
+        raise ConditionRejected("A condition must be plain JSON values.") from exc
+
+    ranges = RANGES.get(task_id)
+    if ranges is None:
+        raise GuardSetupError(f"{task_id}: no ranges registered in sim/ranges.py")
+    settable = ranges.settable()
+    unknown = sorted(set(plain) - set(settable))
+    if unknown:
+        raise ConditionRejected(
+            "Cannot set: " + ", ".join(unknown) + ". Settable: " + ", ".join(settable)
+        )
+    missing = [p for p in settable if p not in plain]
+    if missing:
+        raise ConditionRejected("Missing values for: " + ", ".join(missing))
+
+    plcworld_dir = (config or SimConfig.from_env()).plcworld_dir
+    required, _known, fixed = _shape(plcworld_dir, task_id)
+    scenario: dict[str, Any] = {}
+
+    def put(path: str, value: Any) -> None:
+        node = scenario
+        *parents, last = path.split("/")
+        for part in parents:
+            child = node.setdefault(part, {})
+            if not isinstance(child, dict):
+                raise GuardSetupError(f"{task_id}: {path} sits under a non-object field")
+            node = child
+        node[last] = value
+
+    for path in sorted(required - set(fixed)):  # containers, including empty ones
+        put(path, {})
+    for path, text in sorted(fixed.items()):
+        if path != "id" and text is not _VARIES:
+            put(path, json.loads(text))
+    for path in settable:
+        put(path, plain[path])
+    if ranges.derive is not None:
+        ranges.derive(scenario)
+    return with_neutral_id(scenario)
 
 
 def check_condition(

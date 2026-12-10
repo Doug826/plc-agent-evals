@@ -6,9 +6,11 @@ computes a key when a real cache (anything other than NullCache) is passed.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any, Protocol
 
 from sim.models import RunResult
@@ -30,6 +32,8 @@ class NullCache:
         return None
 
 
+# Part of every key: bump when the stored RunResult changes shape. Changes to
+# _runner.py are picked up automatically through its hash.
 CACHE_SCHEMA = 1
 DATASET_VERSION = "split-v1"
 
@@ -38,6 +42,12 @@ def _canonical(value: Any) -> str:
     return json.dumps(
         value, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
     )
+
+
+@functools.lru_cache(maxsize=1)
+def _runner_sha256() -> str:
+    # Changes to the code that drives PLCWorld change the key automatically.
+    return hashlib.sha256((Path(__file__).parent / "_runner.py").read_bytes()).hexdigest()
 
 
 def _plcworld_version() -> str:
@@ -90,6 +100,7 @@ def cache_key(
         "schema": CACHE_SCHEMA,
         "dataset": dataset_version,
         "plcworld": plcworld_version or _plcworld_version(),
+        "runner": _runner_sha256(),
         "task": task_id,
         "condition": cond,
         "program_sha256": hashlib.sha256(program.encode("utf-8")).hexdigest(),
