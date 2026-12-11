@@ -48,7 +48,7 @@ class FinalAnswerC(FinalAnswer):
 
 SimulateOutcome = Literal[
     "ran",  # the guard accepted the condition and the simulator returned a result
-    "could_not_run",  # accepted, but the simulator had an infrastructure error
+    "could_not_run",  # accepted, but the simulator had an infrastructure error (not counted)
     "rejected",  # the guard rejected the condition (counts against the cap)
     "unavailable",  # no simulation for this task (does not count)
     "refused",  # the simulate cap was already used up (not run)
@@ -66,8 +66,8 @@ class SimulateCall(BaseModel):
     outcome: SimulateOutcome
     counted: bool  # counted against max_simulate_calls
     agent_outcome: str | None = None  # filter_for_agent's "outcome" when it ran
-    # rejected: the guard's message (shown to the agent); unavailable: the internal
-    # reason (never shown to the agent).
+    # rejected: the guard's message (shown to the agent); unavailable and
+    # could_not_run: the internal reason (never shown to the agent).
     reason: str | None = None
 
 
@@ -145,6 +145,7 @@ class RunRecord(BaseModel):
     simulate_rejected: int = 0  # of those, rejected by the guard
     simulate_unavailable: int = 0  # calls answered "not available" (not counted)
     simulate_refused: int = 0  # calls made after the cap was used up (not run)
+    simulate_infra_errors: int = 0  # accepted calls the simulator could not run (not counted)
     simulate_log: list[SimulateCall] = Field(default_factory=list)
     # tested_conditions cross-checked against the simulate calls that ran:
     tested_conditions_unparsed: list[str] = Field(default_factory=list)  # not a JSON object

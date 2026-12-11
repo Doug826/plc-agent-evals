@@ -480,6 +480,7 @@ def run_plan(
                 + (
                     f" simulate={record.simulate_calls} rejected={record.simulate_rejected}"
                     f" unavailable={record.simulate_unavailable}"
+                    f" infra={record.simulate_infra_errors}"
                     if record.variant == "C"
                     else ""
                 )

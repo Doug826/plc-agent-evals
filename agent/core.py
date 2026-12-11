@@ -72,6 +72,7 @@ Simulator = Callable[[str, dict[str, Any], str], sim.RunResult]
 CHECK_TOOL = "check_program"
 SIMULATE_TOOL = "simulate"
 SIM_UNAVAILABLE_MSG = "Simulation is not available for this task."
+SIM_INFRA_MSG = "The simulator could not run this condition. Try again."
 SIM_CAP_NOTE = "Simulate limit reached: this condition was not run."
 REFUSED_NOTE = "Repair limit reached: this program was not checked. Return your final answer now."
 FINAL_CHECK_NOTE = (
@@ -198,11 +199,20 @@ def simulate(ctx: RunContext[Deps], code: str, values: dict[str, Any]) -> dict[s
         return {"status": "rejected", "message": message}
     except guard.GuardSetupError as exc:
         return unavailable(f"{type(exc).__name__}: {exc}")
-    result = deps.simulator(deps.task_id, scenario, code)
+    try:
+        result = deps.simulator(deps.task_id, scenario, code)
+    except Exception as exc:  # infrastructure fault: not the program's, not counted
+        record(
+            "could_not_run", False, reason=f"simulator_exception: {type(exc).__name__}: {exc}"[:500]
+        )
+        return {"status": "could_not_run", "message": SIM_INFRA_MSG}
     shown = guard.filter_for_agent(result)
+    if shown.get("status") != "ran":
+        # Infrastructure error: shown as could_not_run, recorded, not counted against C.
+        record("could_not_run", False, reason=(result.infra_reason or "unknown")[:500])
+        return shown
     deps.simulate_used += 1
-    ran = shown.get("status") == "ran"
-    record("ran" if ran else "could_not_run", True, agent_outcome=shown.get("outcome"))
+    record("ran", True, agent_outcome=shown.get("outcome"))
     return shown
 
 
@@ -221,7 +231,7 @@ def simulate_description(task_id: str) -> str:
         '"task_success", "safety_violation", "problems": [...]} (plus "program_error" '
         'text when the program could not run), or {"status": "rejected" | "unavailable" '
         '| "could_not_run" | "refused", "message": ...}. A rejected condition still uses '
-        "one of your simulate calls.\n"
+        "one of your simulate calls; could_not_run does not.\n"
         f"Settable fields for this task: {fields}"
     )
 
@@ -282,6 +292,7 @@ def effective_caps(variant: Variant, caps: AgentCaps) -> AgentCaps:
             max_repairs=0,
             max_output_tokens=caps.max_output_tokens,
             max_total_tokens=caps.max_total_tokens,
+            max_simulate_calls=caps.max_simulate_calls,
         )
     return caps
 
@@ -383,11 +394,15 @@ def run_agent(
     simulator (C only) replaces sim.run, for tests; the guard is always used.
     """
     caps = effective_caps(variant, caps)
-    env_config = sim.SimConfig.from_env()
-    sim_config = (
-        env_config if plcworld_dir is None else replace(env_config, plcworld_dir=plcworld_dir)
-    )
-    plcworld_dir = sim_config.plcworld_dir
+    # Read the simulator settings only when they are needed, so a bad PLC_SIM_*
+    # setting cannot break an A or B run that was given its PLCWorld folder.
+    sim_config: sim.SimConfig | None = None
+    if variant == "C" or plcworld_dir is None:
+        env_config = sim.SimConfig.from_env()
+        sim_config = (
+            env_config if plcworld_dir is None else replace(env_config, plcworld_dir=plcworld_dir)
+        )
+        plcworld_dir = sim_config.plcworld_dir
     public = load_public_task(task_id, plcworld_dir)
     answer_type = output_type(variant)
     prompt = assemble(
@@ -400,6 +415,7 @@ def run_agent(
     agent = build_agent(variant, prompt, caps, task_id)
     deps = Deps(task_id=task_id, caps=caps, checker=checker or default_checker)
     if variant == "C":
+        assert sim_config is not None
         deps.sim_config = sim_config
         deps.simulator = simulator or default_simulator(sim_config)
     effort_map = map_effort(model, effort)
@@ -490,11 +506,18 @@ def run_agent(
         final_check_passed=(
             None if not checked or final_sha is None else final_sha in deps.passing_shas
         ),
-        simulation_available=simulation_available(task_id) if variant == "C" else None,
+        # False also when the guard could not be set up during the run, so such runs
+        # are excluded with the tasks that have no ranges.
+        simulation_available=(
+            simulation_available(task_id) and not any(c.outcome == "unavailable" for c in sims)
+            if variant == "C"
+            else None
+        ),
         simulate_calls=deps.simulate_used,
         simulate_rejected=sum(c.outcome == "rejected" for c in sims),
         simulate_unavailable=sum(c.outcome == "unavailable" for c in sims),
         simulate_refused=sum(c.outcome == "refused" for c in sims),
+        simulate_infra_errors=sum(c.outcome == "could_not_run" for c in sims),
         simulate_log=sims,
         **(cross or {}),
     )
@@ -521,7 +544,7 @@ def _cross_check(
 
     tested_conditions_match is None when the agent wrote no answer of its own.
     """
-    accepted = {_canonical(c.values) for c in sims if c.outcome in ("ran", "could_not_run")}
+    accepted = {_canonical(c.values) for c in sims if c.outcome == "ran"}
     listed: set[str] = set()
     unparsed: list[str] = []
     not_simulated: list[str] = []

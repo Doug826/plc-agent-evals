@@ -34,6 +34,7 @@ from agent.core import (
     SIM_CAP_NOTE,
     SIM_UNAVAILABLE_MSG,
     SIMULATE_TOOL,
+    effective_caps,
     run_agent,
     simulate_description,
     tool_descriptions,
@@ -121,12 +122,26 @@ def plcworld_c(fake_plcworld: Path) -> Path:
 class FakeSimulator:
     """Stands in for sim.run: records scenarios, returns a grader-side RunResult."""
 
-    def __init__(self, *, success: bool = True) -> None:
+    def __init__(self, *, success: bool = True, infra: str | None = None) -> None:
         self.success = success
+        self.infra = infra  # "status": an infra_error result; "raise": an exception
         self.calls: list[tuple[str, dict[str, Any], str]] = []
 
     def __call__(self, task_id: str, scenario: dict[str, Any], program: str) -> sim.RunResult:
         self.calls.append((task_id, scenario, program))
+        if self.infra == "raise":
+            raise RuntimeError(f"bridge died {SECRET_TRACE}")
+        if self.infra == "status":
+            return sim.RunResult(
+                task_id=task_id,
+                condition_kind="custom",
+                scenario_sha256="s" * 64,
+                status="infra_error",
+                infra_reason=f"process_timeout {SECRET_RULE}",
+                duration_s=0.1,
+                attempts=3,
+                program_sha256=_sha(program.encode()),
+            )
         return sim.RunResult(
             task_id=task_id,
             condition_kind="custom",
@@ -294,6 +309,40 @@ def test_guard_setup_error_is_neutral_and_not_counted(fake_plcworld: Path) -> No
     assert call.reason is not None and "GuardSetupError" in call.reason  # recorded only
     assert "GuardSetupError" not in _visible_text(messages)
     assert "official scenarios" not in _visible_text(messages)
+
+
+@pytest.mark.parametrize("infra", ["status", "raise"])
+def test_simulator_infra_error_is_recorded_and_not_counted(plcworld_c: Path, infra: str) -> None:
+    """An infrastructure fault is not the program's: shown as could_not_run, free, recorded."""
+    simulator = FakeSimulator(infra=infra)
+    caps = AgentCaps(8, 2, 1000, None, max_simulate_calls=1)
+    record, messages = _run_c(
+        plcworld_c,
+        _script([IN_RANGE, IN_RANGE], [json.dumps(IN_RANGE)]),
+        caps=caps,
+        simulator=simulator,
+    )
+    returns = _sim_returns(messages)
+    assert [r["status"] for r in returns] == ["could_not_run", "could_not_run"]
+    assert all(set(r) == {"status", "message"} for r in returns)
+    assert len(simulator.calls) == 2  # the cap of 1 was never used up
+    assert record.status == "ok" and record.simulate_calls == 0
+    assert record.simulate_infra_errors == 2 and record.simulation_available is True
+    assert all(c.outcome == "could_not_run" and not c.counted for c in record.simulate_log)
+    assert all(c.reason for c in record.simulate_log)  # recorded, never shown
+    for word in SECRET_WORDS:
+        assert word not in _visible_text(messages)
+    assert record.tested_conditions_not_simulated  # could_not_run gave no result
+
+
+def test_guard_setup_error_marks_run_without_simulation(fake_plcworld: Path) -> None:
+    record, _ = _run_c(fake_plcworld, _script([IN_RANGE]), simulator=FakeSimulator())
+    assert record.simulation_available is False
+
+
+def test_a_records_the_configured_simulate_cap() -> None:
+    caps = AgentCaps(8, 2, 1000, None, max_simulate_calls=7)
+    assert effective_caps("A", caps).max_simulate_calls == 7
 
 
 def test_simulate_cap_refuses_further_calls(plcworld_c: Path) -> None:
