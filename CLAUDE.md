@@ -37,6 +37,7 @@ uv run pytest                        # tests
 uv run ruff check . && uv run ruff format .
 uv run pyright                       # type checks
 uv run pre-commit run --all-files
+make ci                              # full check: clones PLCWorld at 85e3537, runs every test incl. real scoring; no API keys, no spend
 make eval                            # full local eval, once it exists
 ```
 
