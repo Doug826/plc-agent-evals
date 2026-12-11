@@ -57,6 +57,8 @@ from agent.models import GradeRecord, RunRecord
 from agent.repo import REPO_ROOT, TaskNotAllowed, read_split
 
 DEFAULT_MODELS = ("anthropic:claude-haiku-5-5", "openai:gpt-6.1-terra")
+# C is allowed with --variants but not run by default (the presets were planned for A and B).
+DEFAULT_VARIANTS: tuple[Variant, ...] = ("A", "B")
 DEFAULT_EFFORTS: tuple[Effort, ...] = ("low", "medium")
 DEFAULT_SEED = 1
 DEFAULT_MAX_USD = 8.0
@@ -273,13 +275,12 @@ def estimate_run(
 
 def prompt_chars(task_id: str, variant: Variant, caps: AgentCaps, plcworld_dir: Path) -> int:
     """Characters the model sees on the first request: prompt, output schema, tools."""
-    from agent.core import effective_caps, tool_descriptions
-    from agent.models import FinalAnswer
+    from agent.core import effective_caps, output_type, tool_descriptions
     from agent.prompt import assemble
     from agent.public_inputs import load_public_task
 
-    schema = FinalAnswer.model_json_schema()
-    tools = tool_descriptions(variant)
+    schema = output_type(variant).model_json_schema()
+    tools = tool_descriptions(variant, task_id)
     prompt = assemble(
         load_public_task(task_id, plcworld_dir),
         variant,
@@ -476,6 +477,12 @@ def run_plan(
                 f"{planned.task_id}: {record.status} in={record.input_tokens} "
                 f"out={record.output_tokens} ${record.cost_usd} {record.duration_s:.1f}s"
                 + (" (retry)" if attempt else "")
+                + (
+                    f" simulate={record.simulate_calls} rejected={record.simulate_rejected}"
+                    f" unavailable={record.simulate_unavailable}"
+                    if record.variant == "C"
+                    else ""
+                )
             )
             for warning in record.settings_warnings:
                 log(f"    settings warning: {warning}")
@@ -560,6 +567,11 @@ class GroupSummary:
     runs_final_check_failed: int | None = None  # runs with at least one failed final check
     mean_final_repair_turns: float | None = None
     final_passed: int | None = None  # runs whose recorded program passed the gate
+    # Simulate tool (C only; None otherwise)
+    mean_simulate_calls: float | None = None  # counted calls (ran or rejected)
+    mean_simulate_rejected: float | None = None
+    runs_simulation_unavailable: int | None = None  # task had no usable ranges
+    runs_tested_conditions_mismatch: int | None = None  # tested_conditions vs calls made
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -606,7 +618,8 @@ def summarize(
             if len(scored) == len(grade.conditions):
                 task_total += 1
                 task_pass += all(c.U for c in scored)
-        is_b = variant == "B"
+        is_b = variant in ("B", "C")  # variants with the check_program tool
+        is_c = variant == "C"
         checked = variant in FINAL_CHECK_VARIANTS
         out.append(
             GroupSummary(
@@ -641,6 +654,14 @@ def summarize(
                     _mean([r.final_repair_turns for r in rs]) if checked else None
                 ),
                 final_passed=sum(bool(r.final_check_passed) for r in rs) if checked else None,
+                mean_simulate_calls=_mean([r.simulate_calls for r in rs]) if is_c else None,
+                mean_simulate_rejected=_mean([r.simulate_rejected for r in rs]) if is_c else None,
+                runs_simulation_unavailable=(
+                    sum(r.simulation_available is False for r in rs) if is_c else None
+                ),
+                runs_tested_conditions_mismatch=(
+                    sum(r.tested_conditions_match is False for r in rs) if is_c else None
+                ),
             )
         )
     return out
@@ -649,7 +670,8 @@ def summarize(
 def project_full_plan(
     summaries: Sequence[GroupSummary],
 ) -> dict[tuple[str, str | None], float | None]:
-    """Projected USD for FULL_PLAN_RUNS runs per model x effort (C = C_COST_FACTOR x B)."""
+    """Projected USD for FULL_PLAN_RUNS runs per model x effort (C = measured C if the
+    pilot ran it, else C_COST_FACTOR x B)."""
     costs: dict[tuple[str, str | None], dict[str, float | None]] = {}
     for s in summaries:
         costs.setdefault((s.model, s.effort), {})[s.variant] = s.mean_cost_usd
@@ -659,7 +681,8 @@ def project_full_plan(
         if a is None or b is None:
             out[key] = None
             continue
-        per_run = {"A": a, "B": b, "C": b * C_COST_FACTOR}
+        c = by_variant.get("C")  # measured C cost when the pilot ran C
+        per_run = {"A": a, "B": b, "C": c if c is not None else b * C_COST_FACTOR}
         out[key] = FULL_PLAN_RUNS * sum(FULL_PLAN_MIX[v] * per_run[v] for v in FULL_PLAN_MIX)
     return out
 
@@ -697,6 +720,33 @@ def render_final_checks(summaries: Sequence[GroupSummary]) -> list[str]:
             f"| {_num(s.runs_final_check_failed, 'd')} "
             f"| {_num(s.mean_final_repair_turns, '.2f')} "
             f"| {passed}/{s.runs} ({_pct(passed / s.runs if s.runs else None)}) |"
+        )
+    return lines
+
+
+def render_simulate(summaries: Sequence[GroupSummary]) -> list[str]:
+    rows = [s for s in summaries if s.mean_simulate_calls is not None]
+    if not rows:
+        return []
+    lines = [
+        "",
+        "## Simulate (C)",
+        "",
+        "Counted calls are those that ran or that the guard rejected. Runs without "
+        "simulation are on tasks with no usable ranges (sim/ranges.py UNRESOLVED); they "
+        "still ran, with every simulate call answered 'not available'. A mismatch is a "
+        "run whose tested_conditions do not match the conditions it simulated.",
+        "",
+        "| model | effort | var | runs | mean simulate calls | mean rejected "
+        "| runs without simulation | tested_conditions mismatches |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for s in rows:
+        lines.append(
+            f"| {s.model} | {s.effort or '-'} | {s.variant} | {s.runs} "
+            f"| {_num(s.mean_simulate_calls, '.2f')} | {_num(s.mean_simulate_rejected, '.2f')} "
+            f"| {_num(s.runs_simulation_unavailable, 'd')} "
+            f"| {_num(s.runs_tested_conditions_mismatch, 'd')} |"
         )
     return lines
 
@@ -745,12 +795,14 @@ def render_summary(
             f"| {_num(s.repair_cap_hits, 'd')} |"
         )
     lines += render_final_checks(summaries)
+    lines += render_simulate(summaries)
     lines += [
         "",
         f"## Projected cost of the full plan ({FULL_PLAN_RUNS} runs)",
         "",
         "Assumes the runs split evenly over A, B and C, and C costs "
-        f"{C_COST_FACTOR} x B per run, at this pilot's caps and mean cost per run.",
+        f"{C_COST_FACTOR} x B per run unless C was measured, at this pilot's caps and "
+        "mean cost per run.",
         "",
         "| model | effort | projected USD | approx GBP |",
         "| --- | --- | ---: | ---: |",
@@ -776,7 +828,13 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--models", nargs="+", help="default: the preset's")
     parser.add_argument("--efforts", nargs="+", choices=EFFORTS, help="default: the preset's")
-    parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
+    parser.add_argument(
+        "--variants",
+        nargs="+",
+        choices=VARIANTS,
+        default=list(DEFAULT_VARIANTS),
+        help="default: A B (C is allowed)",
+    )
     parser.add_argument("--tasks", nargs="+", help="default: the preset's")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--dry-run", action="store_true", help="print the plan and estimate only")
@@ -854,6 +912,15 @@ def main(
     )
     print(f"Models: {', '.join(args.models)}; efforts: {', '.join(args.efforts)}")
     print(f"Tasks: {', '.join(tasks)}")
+    if "C" in args.variants:
+        from agent.core import simulation_available
+
+        no_sim = [t for t in tasks if not simulation_available(t)]
+        if no_sim:
+            print(
+                "C has no simulation on (run anyway, recorded as simulation_available=False): "
+                + ", ".join(no_sim)
+            )
     print(format_estimate(est, caps))
     if preset.grade_seconds:
         print(format_grading(plan, preset.grade_seconds, args.grade_jobs))
