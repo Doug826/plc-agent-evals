@@ -30,7 +30,7 @@ from pydantic_ai.models.test import TestModel
 
 import sim
 from agent.config import AgentCaps, ModelPrice, TokenUsage, cost_usd
-from agent.core import CHECK_TOOL, REFUSED_NOTE, run_agent
+from agent.core import CHECK_TOOL, FINAL_CHECK_NOTE, REFUSED_NOTE, run_agent
 from agent.models import FinalAnswer, RunRecord
 from agent.public_inputs import PublicInputError, load_public_task
 
@@ -218,7 +218,9 @@ def test_variant_b_checks_repairs_and_stops(fake_plcworld: Path) -> None:
         checker=checker,
     )
     assert record.status == "ok"
-    assert checker.calls == [BROKEN, GOOD]
+    assert checker.calls == [BROKEN, GOOD, GOOD]  # two tool checks, then the final check
+    assert record.final_check_calls == 1 and record.final_check_failures == 0
+    assert record.final_check_passed is True
     assert [c.ok for c in record.checks] == [False, True]
     assert [c.is_repair for c in record.checks] == [False, True]
     assert record.repairs == 1 and record.tool_calls == 2 and record.turns == 3
@@ -254,11 +256,137 @@ def test_variant_b_repair_cap_refuses_further_checks(fake_plcworld: Path) -> Non
         plcworld_dir=fake_plcworld, checker=checker,
     )  # fmt: skip
     assert record.status == "ok"
-    assert len(checker.calls) == 2  # first check + one repair; the third is refused
+    # first check + one repair; the third is refused; then the final check of the answer
+    assert checker.calls == [BROKEN, BROKEN, BROKEN]
     assert [c.ran for c in record.checks] == [True, True, False]
     assert record.repairs == 1
     assert _tool_returns(messages)[-1] == {"ok": False, "errors": [], "note": REFUSED_NOTE}
     assert record.final_matches_passing_check is False
+    # no repair left: the failing answer is kept, not sent back
+    assert record.final_check_calls == 1 and record.final_check_failures == 1
+    assert record.final_repair_turns == 0 and record.final_check_passed is False
+
+
+def _retry_contents(messages: list[ModelMessage]) -> list[Any]:
+    """Final-check repair turns: the output tool's return, marked as retried."""
+    return [
+        json.loads(str(p.content))
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart) and p.tool_name != CHECK_TOOL and p.outcome == "retried"
+    ]
+
+
+def test_final_check_sends_errors_back_and_accepts_fix(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _final(info, GOOD if _retry_contents(messages) else BROKEN)
+
+    record, messages = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS,
+        plcworld_dir=fake_plcworld, checker=checker,
+    )  # fmt: skip
+    assert record.status == "ok"
+    assert record.final is not None and record.final.program == GOOD
+    assert checker.calls == [BROKEN, GOOD]
+    assert record.turns == 2 and record.tool_calls == 0 and record.checks == []
+    assert record.final_check_calls == 2 and record.final_check_failures == 1
+    assert record.final_repair_turns == 1 and record.repairs == 1
+    assert record.final_check_passed is True and record.final_matches_passing_check is True
+    (retry,) = _retry_contents(messages)
+    assert retry == {
+        "ok": False,
+        "errors": [{"kind": "local_parse_error", "line": 3, "message": "';' expected"}],
+        "note": FINAL_CHECK_NOTE,
+    }
+    assert CANARY not in _all_text(messages)
+    assert "also run through the same check" in _all_text(messages)
+
+
+def test_final_check_keeps_failing_program_when_repairs_run_out(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _final(info, BROKEN)  # never fixes it
+
+    record, messages = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS,
+        plcworld_dir=fake_plcworld, checker=checker,
+    )  # fmt: skip
+    assert record.status == "ok"  # a typed answer came back; it just fails the gate
+    assert record.final is not None and record.final.program == BROKEN
+    assert record.turns == 3 and len(checker.calls) == 3  # answer + 2 repair turns
+    assert record.repairs == 2 and record.final_repair_turns == 2
+    assert record.final_check_calls == 3 and record.final_check_failures == 3
+    assert record.final_check_passed is False
+    assert len(_retry_contents(messages)) == 2
+
+
+def test_final_check_respects_request_cap(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _final(info, BROKEN)
+
+    caps = AgentCaps(
+        max_model_requests=2, max_repairs=5, max_output_tokens=100, max_total_tokens=None
+    )
+    record, _ = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=caps,
+        plcworld_dir=fake_plcworld, checker=checker,
+    )  # fmt: skip
+    assert record.status == "ok" and record.turns == 2
+    assert record.final_repair_turns == 1 and record.final_check_failures == 2
+    assert record.final_check_passed is False and record.final is not None
+
+
+def test_final_check_respects_token_cap(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _final(info, BROKEN)
+
+    # Find the first request's size, then cap the run just above it: the first answer
+    # is checked and sent back, and the second request goes over the token cap.
+    probe, _ = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS,
+        plcworld_dir=fake_plcworld, checker=FakeChecker(),
+    )  # fmt: skip
+    first = probe.total_tokens // probe.turns
+    caps = AgentCaps(
+        max_model_requests=6, max_repairs=5, max_output_tokens=100, max_total_tokens=first + 1
+    )
+    record, _ = run_agent(
+        "B", "MAT-E01", FunctionModel(model_fn), seed=1, caps=caps,
+        plcworld_dir=fake_plcworld, checker=checker,
+    )  # fmt: skip
+    assert record.status == "cap_exceeded" and record.turns == 2
+    assert record.final is not None and record.final.program == BROKEN  # last checked
+    assert record.final_from_last_check and record.final_check_passed is False
+    assert record.final_check_calls == 1 and record.final_repair_turns == 1
+
+
+def test_variant_a_has_no_final_check(fake_plcworld: Path) -> None:
+    checker = FakeChecker()
+    calls = 0
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        nonlocal calls
+        calls += 1
+        return _final(info, BROKEN)
+
+    record, messages = run_agent(
+        "A", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS,
+        plcworld_dir=fake_plcworld, checker=checker,
+    )  # fmt: skip
+    assert calls == 1 and record.turns == 1 and checker.calls == []
+    assert record.status == "ok" and record.final is not None
+    assert record.final.program == BROKEN
+    assert record.final_check_calls == 0 and record.final_check_failures == 0
+    assert record.final_check_passed is None and _retry_contents(messages) == []
+    assert "same check" not in _all_text(messages)
 
 
 def test_variant_b_request_cap_ends_run(fake_plcworld: Path) -> None:

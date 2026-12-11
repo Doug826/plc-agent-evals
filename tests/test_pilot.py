@@ -182,6 +182,44 @@ def test_cli_refuses_test_task_before_anything(tmp_path: Path) -> None:
     assert code == 2 and runner.calls == [] and not (tmp_path / "runs.jsonl").exists()
 
 
+def test_hard_preset() -> None:
+    hard = pilot.PRESETS["hard"]
+    tasks = hard.tasks
+    assert len(tasks) == len(set(tasks)) == 8
+    assert pilot.check_dev_tasks(tasks) == list(tasks)
+    gpt55_zero = {"MAT-H01", "MAT-H05", "MAT-H06", "MAT-H07", "MOT-H02", "MOT-H04",
+                  "MOT-H09", "MOT-H11", "MOT-M04", "MOT-M13", "MOT-M19"}  # fmt: skip
+    assert set(tasks) <= gpt55_zero
+    assert {t[:3] for t in tasks} == {"MAT", "MOT"}
+    assert sum(t.split("-")[1][0] == "M" for t in tasks) >= 2
+    assert set(hard.grade_seconds) == set(tasks)
+    assert hard.efforts == ("medium",)
+    assert "anthropic:claude-sonnet-5-5" in hard.models and len(hard.models) == 3
+    assert hard.caps.max_output_tokens == 32768
+    assert (hard.caps.max_model_requests, hard.caps.max_repairs) == (4, 2)
+    assert hard.caps.max_total_tokens is not None and hard.caps.max_total_tokens > 2 * 32768
+    assert hard.out_dir != pilot.PRESETS["pilot1"].out_dir
+    plan = pilot.make_plan(hard.models, hard.efforts, ("A", "B"), tasks, 1)
+    assert len(plan) == 48
+    from agent.config import PRICES as REAL_PRICES
+
+    assert all(m in REAL_PRICES for m in hard.models)
+
+
+def test_hard_preset_cli_defaults(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    prices = {m: ModelPrice(Decimal("1"), Decimal("5")) for m in pilot.HARD_MODELS}
+    argv = ["--preset", "hard", "--dry-run", "--out-dir", str(tmp_path)]
+    assert pilot.main(argv, runner=FakeRunner(), chars=_chars, prices=prices) == 0
+    captured = capsys.readouterr()
+    out = captured.out
+    assert "a real run would stop" in captured.err  # worst case over the default $8
+    assert "Preset: hard" in out and "= 48 runs" in out and "Expected grading time" in out
+    assert "32768 output tokens" in out
+    args = pilot.parse_args(["--preset", "hard"])
+    assert args.out_dir == pilot.REPO_ROOT / "results" / "pilot-hard"
+    assert args.grade_jobs == 2 and args.max_usd == 8.0
+
+
 def test_default_plan_is_80_runs() -> None:
     plan = pilot.make_plan(
         pilot.DEFAULT_MODELS, pilot.DEFAULT_EFFORTS, ("A", "B"), [*pilot.PILOT_TASKS], 1
@@ -236,7 +274,21 @@ def test_max_usd_stops_before_running(tmp_path: Path, capsys: pytest.CaptureFixt
     assert _main(tmp_path, "--max-usd", "0.01", runner=runner) == 3
     assert runner.calls == [] and not (tmp_path / "runs.jsonl").exists()
     captured = capsys.readouterr()
-    assert "worst case" in captured.out and "over --max-usd" in captured.err
+    assert "worst case" in captured.out and "over --max-worst-usd" in captured.err
+
+
+def test_max_worst_usd_accepts_worst_case_but_spend_stop_holds(tmp_path: Path) -> None:
+    runner = FakeRunner()  # each fake run costs $0.01
+    code = _main(tmp_path, "--max-usd", "0.02", "--max-worst-usd", "1", runner=runner)
+    assert code == 0 and len(runner.calls) == 2  # stopped by recorded spend
+
+
+def test_spend_bound_is_max_usd_plus_one_run() -> None:
+    plan = pilot.make_plan(["p:cheap"], ["low"], ["A", "B"], ["MAT-E01", "MOT-E03"], 1)
+    est = pilot.estimate_plan(plan, _chars, CAPS, PRICES)
+    assert est.max_run_worst_usd > 0
+    assert est.spend_bound(Decimal("0.001")) == Decimal("0.001") + est.max_run_worst_usd
+    assert est.spend_bound(Decimal(100)) == est.worst_usd
 
 
 def test_unpriced_model_stops(tmp_path: Path) -> None:
@@ -268,6 +320,38 @@ def test_runs_grades_and_resumes(tmp_path: Path) -> None:
     assert runner2.calls == [] and grader2.calls == []
     assert len(pilot.read_runs(tmp_path / "runs.jsonl")) == 4
     assert len(pilot.read_grades(tmp_path / "grades.jsonl")) == 4
+
+
+def test_parallel_grading_resumes(tmp_path: Path) -> None:
+    import threading
+
+    records = [fake_record(task=t) for t in ("MAT-E01", "MOT-E03", "MAT-E02", "MOT-E01")]
+    grades_path = tmp_path / "grades.jsonl"
+    seen_threads: set[int] = set()
+    barrier = threading.Barrier(2, timeout=5)
+
+    def grader(record: RunRecord) -> GradeRecord:
+        seen_threads.add(threading.get_ident())
+        if record.task_id == "MAT-E02":
+            raise RuntimeError("bridge down")
+        if record.task_id in ("MAT-E01", "MOT-E03"):
+            barrier.wait()  # proves two programs are graded at the same time
+        return fake_grade(record, [(True, False)])
+
+    with pytest.raises(RuntimeError, match="bridge down"):
+        pilot.grade_all(records, grades_path, grader, log=lambda s: None, jobs=2)
+    assert len(seen_threads) == 2
+    assert {g.task_id for g in pilot.read_grades(grades_path)} == {"MAT-E01", "MOT-E03", "MOT-E01"}
+
+    calls: list[str] = []
+
+    def grader2(record: RunRecord) -> GradeRecord:
+        calls.append(record.task_id)
+        return fake_grade(record, [(True, False)])
+
+    grades = pilot.grade_all(records, grades_path, grader2, log=lambda s: None, jobs=2)
+    assert calls == ["MAT-E02"] and len(grades) == 4
+    assert len(pilot.read_grades(grades_path)) == 4
 
 
 def test_model_error_retried_once_only(tmp_path: Path) -> None:
@@ -383,11 +467,43 @@ def test_summary_maths() -> None:
     assert b.mean_checks == pytest.approx(2.0)
     assert b.request_cap_hits == 1 and b.repair_cap_hits == 1
 
+    assert a.mean_final_checks is None and a.final_passed is None
+    assert b.mean_final_checks == 0 and b.final_passed == 0
+
     projected = pilot.project_full_plan(summaries)
     expected = 2000 * (0.02 + 0.06 + 0.06 * 1.2) / 3
     assert projected[("p:cheap", "low")] == pytest.approx(expected)
     text = pilot.render_summary(summaries, CAPS)
     assert "| p:cheap | low | A | 3 |" in text and f"{expected:.2f}" in text
+
+
+def test_final_check_summary() -> None:
+    b1 = fake_record(variant="B").model_copy(
+        update={"final_check_calls": 2, "final_check_failures": 1, "final_repair_turns": 1,
+                "final_check_passed": True}
+    )  # fmt: skip
+    b2 = fake_record(variant="B").model_copy(
+        update={"final_check_calls": 3, "final_check_failures": 3, "final_repair_turns": 2,
+                "final_check_passed": False}
+    )  # fmt: skip
+    a = fake_record()
+    summaries = pilot.summarize([a, b1, b2], [], {})
+    sb = next(s for s in summaries if s.variant == "B")
+    assert sb.mean_final_checks == pytest.approx(2.5) and sb.runs_final_check_failed == 2
+    assert sb.mean_final_repair_turns == pytest.approx(1.5) and sb.final_passed == 1
+    text = pilot.render_summary(summaries, CAPS, "Pilot summary (hard)")
+    assert "# Pilot summary (hard)" in text and "## Final check" in text
+    assert "| p:cheap | low | B | 2 | 0.00 | 2.50 | 2 | 1.50 | 1/2 (50%) |" in text
+
+
+def test_old_run_records_still_load() -> None:
+    data = fake_record().model_dump()
+    for key in ("final_check_calls", "final_check_failures", "final_repair_turns",
+                "final_check_passed"):  # fmt: skip
+        data.pop(key)
+    data["schema_version"] = "agent-run/2"
+    old = RunRecord.model_validate(data)
+    assert old.final_check_calls == 0 and old.final_check_passed is None
 
 
 def test_projection_needs_both_variants() -> None:

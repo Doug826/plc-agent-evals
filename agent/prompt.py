@@ -21,7 +21,7 @@ from agent.config import AgentCaps, Variant
 from agent.public_inputs import PublicTask
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
-PROMPT_VERSION = "v1"
+PROMPT_VERSION = "v2"
 
 
 @dataclass(frozen=True)

@@ -93,6 +93,17 @@ To run it in WSL:
 
 `make pilot` loads `.env` through `uv run --env-file .env`. It is resumable: run it again after an interruption and it skips recorded runs and grades. A model error is retried once, never more. Pass other options with `PILOT_ARGS`, e.g. `make pilot PILOT_ARGS="--efforts low --max-usd 4"`; see `uv run python -m agent.pilot --help`. One run on its own: `uv run --env-file .env python -m agent.run --variant B --task MAT-E10 --model anthropic:claude-haiku-5-5 --effort low --seed 1`.
 
+### Hard pilot
+
+`--preset hard` runs A and B on 8 dev tasks that GPT-5.5 failed in PLCWorld's released records (MAT-H01, MAT-H07, MOT-H04, MOT-H09, MOT-H11, MOT-M04, MOT-M13, MOT-M19) with `anthropic:claude-haiku-5-5`, `openai:gpt-6.1-terra` and `anthropic:claude-sonnet-5-5` at medium effort, seed 1: 48 runs, written to `results/pilot-hard/` (pilot 1 stays in `results/pilot/`). It allows 32768 output tokens per request, 4 requests, 2 repairs and 120,000 tokens per run. In B, every final answer also goes through the check; a failing one is sent back for a repair while the caps allow, and the summary has a final-check table per model.
+
+```sh
+make pilot-hard-dry                                   # plan, cost estimate, expected grading time
+make pilot-hard PILOT_ARGS="--max-worst-usd 20"       # run, grade, summarise
+```
+
+The worst case (every request at the full output cap) is over the default `--max-usd` of 8 USD, so a real run refuses to start unless you accept it with `--max-worst-usd`. Spending still stops once recorded spend reaches `--max-usd`; the dry run prints the most it can then spend (`--max-usd` plus one run). Grading the hard tasks is slow (each Hard condition takes about 1 to 1.5 minutes), so programs are graded two at a time by default (`--grade-jobs`); the dry run prints the expected grading time. Grading is resumable: run the same command again after an interruption.
+
 ## Credits
 
 Built on [PLCWorld](https://github.com/yunji0516/PLCWorld), described in the [PLCWorld paper, arXiv:2610.02982](https://arxiv.org/abs/2610.02982). This project uses PLCWorld commit `85e3537` and is not an official PLCWorld project.

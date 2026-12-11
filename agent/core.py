@@ -1,8 +1,12 @@
 """Variants A and B of the agent, built on pydantic-ai.
 
-A: one model request, no function tools; returns a FinalAnswer.
+A: one model request, no function tools, no check; returns a FinalAnswer.
 B: the same prompt plus a check_program(code) tool backed by sim.check (PLCWorld's
    plant-free submission-profile gate), under caps on model requests and repairs.
+   Every final answer of B also goes through the same gate (the final check, an
+   output validator shared by every variant in FINAL_CHECK_VARIANTS, so C gets it
+   too). A failing final answer gets its errors back as a repair turn while the
+   caps allow; otherwise the failing program is kept and recorded as such.
 
 The agent only ever sees the public prompt and, in B, the gate's compile/contract
 errors (kind, line, name, message). It never sees conditions, scenario files,
@@ -13,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import inspect
+import json
 import time
 import uuid
 import warnings
@@ -25,6 +30,7 @@ from typing import Any
 from pydantic_ai import (
     Agent,
     ModelAPIError,
+    ModelRetry,
     ModelSettings,
     RunContext,
     UnexpectedModelBehavior,
@@ -47,6 +53,12 @@ Checker = Callable[[str, str], sim.CheckResult]  # (task_id, program) -> result
 
 CHECK_TOOL = "check_program"
 REFUSED_NOTE = "Repair limit reached: this program was not checked. Return your final answer now."
+FINAL_CHECK_NOTE = (
+    "Your submitted final answer failed the check: its program has the errors listed. "
+    "Fix them and submit the corrected final answer."
+)
+# Variants whose final answer goes through the gate (C joins this when it exists).
+FINAL_CHECK_VARIANTS: frozenset[Variant] = frozenset({"B"})
 
 
 def sha256_text(text: str) -> str:
@@ -67,6 +79,9 @@ class Deps:
     last_failed: bool = False
     last_program: str | None = None
     passing_shas: set[str] = field(default_factory=set)
+    final_check_calls: int = 0
+    final_check_failures: int = 0
+    final_repair_turns: int = 0
 
 
 def check_program(ctx: RunContext[Deps], code: str) -> dict[str, Any]:
@@ -103,6 +118,39 @@ def check_program(ctx: RunContext[Deps], code: str) -> dict[str, Any]:
     return {"ok": result.ok, "errors": errors}
 
 
+def final_check(ctx: RunContext[Deps], answer: FinalAnswer) -> FinalAnswer:
+    """Output validator: run the gate on the submitted program before accepting it.
+
+    On errors, send them back (as a check_program result would show them, plus a
+    note) for one more try, if a repair and a model request are left and the
+    token cap is not reached. Each such repair turn counts as one repair. When
+    nothing is left, the failing answer is accepted and recorded as failing.
+    The check after a repair turn is not counted again as a repair.
+    """
+    deps = ctx.deps
+    program = answer.program
+    program_sha = sha256_text(program)
+    deps.last_program = program
+    result = deps.checker(deps.task_id, program)  # sim.CheckUnavailable ends the run
+    deps.final_check_calls += 1
+    if result.ok:
+        deps.passing_shas.add(program_sha)
+        deps.last_failed = False
+        return answer
+    deps.final_check_failures += 1
+    caps = deps.caps
+    usage = ctx.usage
+    tokens_left = caps.max_total_tokens is None or usage.total_tokens < caps.max_total_tokens
+    if deps.repairs < caps.max_repairs and usage.requests < caps.max_model_requests and tokens_left:
+        deps.repairs += 1
+        deps.final_repair_turns += 1
+        deps.last_failed = False  # the repair is already counted
+        errors = [issue.model_dump(exclude_none=True) for issue in result.issues]
+        raise ModelRetry(json.dumps({"ok": False, "errors": errors, "note": FINAL_CHECK_NOTE}))
+    deps.last_failed = True
+    return answer
+
+
 def tool_descriptions(variant: Variant) -> dict[str, str]:
     if variant == "B":
         return {CHECK_TOOL: inspect.getdoc(check_program) or ""}
@@ -121,16 +169,23 @@ def effective_caps(variant: Variant, caps: AgentCaps) -> AgentCaps:
     return caps
 
 
-def build_agent(variant: Variant, prompt: AssembledPrompt) -> Agent[Deps, FinalAnswer]:
-    return Agent(
+def build_agent(
+    variant: Variant, prompt: AssembledPrompt, caps: AgentCaps = DEFAULT_CAPS
+) -> Agent[Deps, FinalAnswer]:
+    checked = variant in FINAL_CHECK_VARIANTS
+    agent = Agent(
         output_type=FinalAnswer,
         deps_type=Deps,
         system_prompt=prompt.system,
         tools=[check_program] if variant == "B" else [],
-        # A must stay one request: no output retries. B may retry a bad answer once.
-        retries={"tools": 1, "output": 0 if variant == "A" else 1},
+        # A must stay one request: no output retries. B may retry a bad answer once,
+        # plus once per final-check repair turn (final_check enforces max_repairs).
+        retries={"tools": 1, "output": 0 if not checked else 1 + caps.max_repairs},
         defer_model_check=True,
     )
+    if checked:
+        agent.output_validator(final_check)
+    return agent
 
 
 def model_settings(
@@ -205,7 +260,7 @@ def run_agent(
     prompt = assemble(
         public, variant, caps, FinalAnswer.model_json_schema(), tool_descriptions(variant)
     )
-    agent = build_agent(variant, prompt)
+    agent = build_agent(variant, prompt, caps)
     deps = Deps(task_id=task_id, caps=caps, checker=checker or default_checker)
     effort_map = map_effort(model, effort)
     settings = model_settings(caps, seed, temperature, effort_map.settings)
@@ -236,7 +291,7 @@ def run_agent(
             status, error, messages = "model_error", _error_text(exc), list(captured)
     duration = time.perf_counter() - started
 
-    if final is None and status == "cap_exceeded" and deps.last_program is not None:
+    if final is None and status in ("cap_exceeded", "output_error") and deps.last_program:
         final = FinalAnswer(program=deps.last_program)
         from_last_check = True
 
@@ -244,6 +299,7 @@ def run_agent(
     usage_reported = usage.input_tokens + usage.output_tokens > 0
     label = model_label(model)
     final_sha = sha256_text(final.program) if final is not None else None
+    checked = variant in FINAL_CHECK_VARIANTS
     record = RunRecord(
         run_id=uuid.uuid4().hex,
         created_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -285,6 +341,12 @@ def run_agent(
         final_from_last_check=from_last_check,
         final_matches_passing_check=(
             None if variant == "A" or final_sha is None else final_sha in deps.passing_shas
+        ),
+        final_check_calls=deps.final_check_calls,
+        final_check_failures=deps.final_check_failures,
+        final_repair_turns=deps.final_repair_turns,
+        final_check_passed=(
+            None if not checked or final_sha is None else final_sha in deps.passing_shas
         ),
     )
     return record, messages

@@ -1,4 +1,4 @@
-.PHONY: install lint format typecheck test check eval pilot pilot-dry
+.PHONY: install lint format typecheck test check eval pilot pilot-dry pilot-hard pilot-hard-dry
 
 install:
 	uv sync
@@ -31,3 +31,12 @@ pilot-dry:
 
 pilot:
 	uv run --env-file .env python -m agent.pilot $(PILOT_ARGS)
+
+# Hard pilot: 8 dev tasks GPT-5.5 failed, 3 models at medium effort, results/pilot-hard/.
+# Its worst case is over the default $8, so a real run needs --max-worst-usd, e.g.
+# make pilot-hard PILOT_ARGS="--max-worst-usd 20"; the $8 spend stop still applies.
+pilot-hard-dry:
+	uv run python -m agent.pilot --preset hard --dry-run $(PILOT_ARGS)
+
+pilot-hard:
+	uv run --env-file .env python -m agent.pilot --preset hard $(PILOT_ARGS)

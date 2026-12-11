@@ -1,7 +1,14 @@
-"""Cost/quality pilot: variants x models x reasoning efforts on 10 dev tasks.
+"""Cost/quality pilot: variants x models x reasoning efforts on a set of dev tasks.
 
-    uv run python -m agent.pilot --dry-run      # plan and cost estimate only
-    uv run python -m agent.pilot                # run, grade, summarise
+    uv run python -m agent.pilot --dry-run                  # pilot 1: plan and estimate
+    uv run python -m agent.pilot                            # pilot 1: run, grade, summarise
+    uv run python -m agent.pilot --preset hard --dry-run    # hard pilot: plan and estimate
+    uv run python -m agent.pilot --preset hard              # hard pilot: run, grade, summarise
+
+Presets (--preset): "pilot1" (default; 10 easy-to-hard dev tasks, results/pilot/) and
+"hard" (8 dev tasks GPT-5.5 failed in PLCWorld's released records, three models at
+medium effort, results/pilot-hard/). --models, --efforts, --tasks and --out-dir
+override the preset.
 
 Steps:
 1. Plan every (model, effort, variant, task) run and estimate its cost from the
@@ -12,8 +19,10 @@ Steps:
    already recorded is skipped. A model error is retried once, never more (also
    across restarts). Stops early if recorded spend reaches --max-usd.
 3. Grades each run's final program on every official condition of its task
-   (evals.grade_run), appending to results/pilot/grades.jsonl. Resumable.
-4. Prints and writes results/pilot/summary.md.
+   (evals.grade_run), appending to <out-dir>/grades.jsonl. Resumable; --grade-jobs
+   programs are graded in parallel (the simulator wrapper retries transient bridge
+   timeouts itself).
+4. Prints and writes <out-dir>/summary.md.
 
 Only dev-split tasks are allowed; test-split tasks are refused (CLAUDE.md rule 2).
 API keys come from the environment (.env); they are never read or printed here.
@@ -27,7 +36,8 @@ import os
 import statistics
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -50,6 +60,7 @@ DEFAULT_MODELS = ("anthropic:claude-haiku-5-5", "openai:gpt-6.1-terra")
 DEFAULT_EFFORTS: tuple[Effort, ...] = ("low", "medium")
 DEFAULT_SEED = 1
 DEFAULT_MAX_USD = 8.0
+DEFAULT_GRADE_JOBS = 2
 DEFAULT_OUT_DIR = REPO_ROOT / "results" / "pilot"
 
 # Ten dev tasks: 4 Easy, 4 Medium, 2 Hard, 2 of each tier per family where possible,
@@ -89,6 +100,61 @@ PILOT_CAPS = AgentCaps(
     max_output_tokens=16384,
     max_total_tokens=60000,
 )
+
+# Hard pilot: eight dev tasks where PLCWorld's released gpt-5.5 records score 0%
+# (the eleven such dev tasks are MAT-H01, MAT-H05, MAT-H06, MAT-H07, MOT-H02, MOT-H04,
+# MOT-H09, MOT-H11, MOT-M04, MOT-M13, MOT-M19). There is no 0% MAT Medium task, so the
+# Medium tasks are all MOT; all three are taken because they grade in seconds. Of the
+# Hard tasks the slowest to grade are left out: MAT-H05 (9 conditions x ~113 s),
+# MAT-H06 (9 x ~141 s) and MOT-H02 (3 x 89.3 s, the slowest MOT Hard).
+# Expected grading seconds per program: official condition 0 timed natively on
+# 11 Dec 2026 with the saved gpt-5.5 repeat-01 program, times the task's number of
+# official conditions. Rough: a different program can end a condition sooner or later.
+HARD_GRADE_SECONDS: dict[str, float] = {
+    "MAT-H01": 6 * 43.1,
+    "MAT-H07": 11 * 60.2,
+    "MOT-H04": 3 * 83.2,
+    "MOT-H09": 3 * 85.6,
+    "MOT-H11": 3 * 73.9,
+    "MOT-M04": 5 * 1.5,
+    "MOT-M13": 5 * 2.6,
+    "MOT-M19": 5 * 2.5,
+}
+HARD_TASKS: tuple[str, ...] = tuple(HARD_GRADE_SECONDS)
+HARD_MODELS = (
+    "anthropic:claude-haiku-5-5",
+    "openai:gpt-6.1-terra",
+    "anthropic:claude-sonnet-5-5",
+)
+# Haiku reached the 16384 output cap at medium effort in pilot 1, so the hard pilot
+# allows 32768 per request. The run total (input + output over all requests) fits
+# one full-length request plus two typical ones on the longest prompts (~14k tokens);
+# a B run stopped by it is graded on its last checked program.
+HARD_CAPS = AgentCaps(
+    max_model_requests=4,
+    max_repairs=2,
+    max_output_tokens=32768,
+    max_total_tokens=120_000,
+)
+
+
+@dataclass(frozen=True)
+class Preset:
+    name: str
+    models: tuple[str, ...]
+    efforts: tuple[Effort, ...]
+    tasks: tuple[str, ...]
+    caps: AgentCaps
+    out_dir: Path
+    grade_seconds: dict[str, float] = field(default_factory=dict)  # per program, if timed
+
+
+PRESETS: dict[str, Preset] = {
+    "pilot1": Preset("pilot1", DEFAULT_MODELS, DEFAULT_EFFORTS, PILOT_TASKS, PILOT_CAPS,
+                     DEFAULT_OUT_DIR),
+    "hard": Preset("hard", HARD_MODELS, ("medium",), HARD_TASKS, HARD_CAPS,
+                   REPO_ROOT / "results" / "pilot-hard", HARD_GRADE_SECONDS),
+}  # fmt: skip
 
 # Typical-case assumptions for the estimate (not measurements: the pilot measures them).
 TYPICAL_OUTPUT_TOKENS: dict[str, int] = {"none": 3000, "low": 4000, "medium": 7000, "high": 12000}
@@ -232,6 +298,12 @@ class PlanEstimate:
     worst_usd: Decimal
     unpriced_models: list[str]
     per_group: dict[tuple[str, str | None, str], tuple[Decimal, Decimal]]
+    max_run_worst_usd: Decimal = Decimal(0)  # the most one run can cost
+
+    def spend_bound(self, max_usd: Decimal) -> Decimal:
+        """Most the pilot can spend: the spend stop is checked before each run, so
+        the last run may overshoot --max-usd by at most one run's worst case."""
+        return min(self.worst_usd, max_usd + self.max_run_worst_usd)
 
 
 def estimate_plan(
@@ -241,7 +313,7 @@ def estimate_plan(
     prices: dict[str, ModelPrice] | None = None,
 ) -> PlanEstimate:
     prices = PRICES if prices is None else prices
-    typical = worst = Decimal(0)
+    typical = worst = max_run = Decimal(0)
     unpriced: set[str] = set()
     groups: dict[tuple[str, str | None, str], tuple[Decimal, Decimal]] = {}
     for run in plan:
@@ -251,10 +323,11 @@ def estimate_plan(
             continue
         typical += est.typical_usd
         worst += est.worst_usd
+        max_run = max(max_run, est.worst_usd)
         key = (run.model, run.effort, run.variant)
         t, w = groups.get(key, (Decimal(0), Decimal(0)))
         groups[key] = (t + est.typical_usd, w + est.worst_usd)
-    return PlanEstimate(len(plan), typical, worst, sorted(unpriced), groups)
+    return PlanEstimate(len(plan), typical, worst, sorted(unpriced), groups, max_run)
 
 
 def gbp(usd: Decimal | float) -> str:
@@ -275,8 +348,30 @@ def format_estimate(est: PlanEstimate, caps: AgentCaps) -> str:
         f"  TOTAL {est.runs} runs: typical ${est.typical_usd:.2f} ({gbp(est.typical_usd)}), "
         f"worst case ${est.worst_usd:.2f} ({gbp(est.worst_usd)})"
     )
+    lines.append(
+        f"  Most one run can cost: ${est.max_run_worst_usd:.3f} ({gbp(est.max_run_worst_usd)})"
+    )
     if est.unpriced_models:
         lines.append(f"  No price for: {', '.join(est.unpriced_models)}")
+    return "\n".join(lines)
+
+
+def format_grading(plan: Sequence[PlannedRun], seconds: dict[str, float], jobs: int) -> str:
+    """Expected grading time from per-program timings (one run = one program)."""
+    lines = [f"Expected grading time ({jobs} parallel job(s); rough, from timed conditions):"]
+    total = 0.0
+    for task in dict.fromkeys(p.task_id for p in plan):
+        n = sum(1 for p in plan if p.task_id == task)
+        per = seconds.get(task)
+        if per is None:
+            lines.append(f"  {task}: {n} programs, not timed")
+            continue
+        total += per * n
+        lines.append(f"  {task}: {n} programs x {per / 60:.1f} min = {per * n / 60:.0f} min")
+    lines.append(
+        f"  TOTAL {total / 3600:.1f} h of grading, about {total / 3600 / max(jobs, 1):.1f} h "
+        f"wall clock with {jobs} job(s)"
+    )
     return "\n".join(lines)
 
 
@@ -394,19 +489,43 @@ def grade_all(
     grades_path: Path,
     grader: Grader,
     log: Callable[[str], None] = print,
+    jobs: int = 1,
 ) -> list[GradeRecord]:
+    """Grade every record not yet in grades_path, `jobs` programs at a time.
+
+    Each grade is appended as soon as it finishes (from this thread only), so an
+    interrupted run loses at most the grades in flight and resumes from the file.
+    """
     grades = read_grades(grades_path)
     done = {g.run_id for g in grades}
-    for record in records:
-        if record.run_id in done:
-            continue
-        grade = grader(record)
+    todo = [r for r in records if r.run_id not in done]
+    todo = list({r.run_id: r for r in todo}.values())
+
+    def save(record: RunRecord, grade: GradeRecord) -> None:
         append_jsonl(grades_path, grade.model_dump_json())
         grades.append(grade)
-        done.add(record.run_id)
         u = sum(1 for c in grade.conditions if c.U)
         n = len(grade.conditions)
         log(f"graded {record.run_id[:8]} {record.task_id} {record.variant}: U {u}/{n}")
+
+    if jobs <= 1:
+        for record in todo:
+            save(record, grader(record))
+        return grades
+    errors: list[BaseException] = []
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = {pool.submit(grader, r): r for r in todo}
+        for future in as_completed(futures):
+            record = futures[future]
+            try:
+                grade = future.result()
+            except Exception as exc:  # keep the other grades; rerun resumes this one
+                errors.append(exc)
+                log(f"grading {record.run_id[:8]} {record.task_id} failed: {exc!r}")
+                continue
+            save(record, grade)
+    if errors:
+        raise errors[0]
     return grades
 
 
@@ -436,6 +555,11 @@ class GroupSummary:
     mean_checks: float | None
     request_cap_hits: int | None
     repair_cap_hits: int | None
+    # Final check (variants in agent.core.FINAL_CHECK_VARIANTS; None otherwise)
+    mean_final_checks: float | None = None
+    runs_final_check_failed: int | None = None  # runs with at least one failed final check
+    mean_final_repair_turns: float | None = None
+    final_passed: int | None = None  # runs whose recorded program passed the gate
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -451,6 +575,8 @@ def summarize(
     every official condition of its task. Conditions with infrastructure errors are
     left out of the rates (counted in infra_errors); a run with any is left out of
     task success."""
+    from agent.core import FINAL_CHECK_VARIANTS
+
     by_run = {g.run_id: g for g in grades}
     groups: dict[tuple[str, str | None, str], list[RunRecord]] = {}
     for r in records:
@@ -481,6 +607,7 @@ def summarize(
                 task_total += 1
                 task_pass += all(c.U for c in scored)
         is_b = variant == "B"
+        checked = variant in FINAL_CHECK_VARIANTS
         out.append(
             GroupSummary(
                 model=model,
@@ -506,6 +633,14 @@ def summarize(
                 repair_cap_hits=(
                     sum(any(not c.ran for c in r.checks) for r in rs) if is_b else None
                 ),
+                mean_final_checks=_mean([r.final_check_calls for r in rs]) if checked else None,
+                runs_final_check_failed=(
+                    sum(r.final_check_failures > 0 for r in rs) if checked else None
+                ),
+                mean_final_repair_turns=(
+                    _mean([r.final_repair_turns for r in rs]) if checked else None
+                ),
+                final_passed=sum(bool(r.final_check_passed) for r in rs) if checked else None,
             )
         )
     return out
@@ -537,9 +672,40 @@ def _num(x: float | None, fmt: str = ".0f") -> str:
     return "-" if x is None else format(x, fmt)
 
 
-def render_summary(summaries: Sequence[GroupSummary], caps: AgentCaps) -> str:
+def render_final_checks(summaries: Sequence[GroupSummary]) -> list[str]:
+    rows = [s for s in summaries if s.mean_final_checks is not None]
+    if not rows:
+        return []
     lines = [
-        "# Pilot summary",
+        "",
+        "## Final check",
+        "",
+        "Every final answer of a checked variant goes through the check_program gate; "
+        "a failing one gets its errors back while a repair and a request are left. "
+        "check_program calls are the agent's own calls to the tool.",
+        "",
+        "| model | effort | var | runs | mean check_program calls | mean final checks "
+        "| runs with a failed final check | mean final repair turns "
+        "| submitted program passed |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for s in rows:
+        passed = s.final_passed or 0
+        lines.append(
+            f"| {s.model} | {s.effort or '-'} | {s.variant} | {s.runs} "
+            f"| {_num(s.mean_checks, '.2f')} | {_num(s.mean_final_checks, '.2f')} "
+            f"| {_num(s.runs_final_check_failed, 'd')} "
+            f"| {_num(s.mean_final_repair_turns, '.2f')} "
+            f"| {passed}/{s.runs} ({_pct(passed / s.runs if s.runs else None)}) |"
+        )
+    return lines
+
+
+def render_summary(
+    summaries: Sequence[GroupSummary], caps: AgentCaps, title: str = "Pilot summary"
+) -> str:
+    lines = [
+        f"# {title}",
         "",
         "Costs are USD list prices (agent.config.PRICES); GBP uses a fixed approximate rate "
         f"of {USD_TO_GBP_APPROX} GBP per USD. Caps: {caps.to_dict()}.",
@@ -578,6 +744,7 @@ def render_summary(summaries: Sequence[GroupSummary], caps: AgentCaps) -> str:
             f"| {_num(s.mean_checks, '.2f')} | {_num(s.request_cap_hits, 'd')} "
             f"| {_num(s.repair_cap_hits, 'd')} |"
         )
+    lines += render_final_checks(summaries)
     lines += [
         "",
         f"## Projected cost of the full plan ({FULL_PLAN_RUNS} runs)",
@@ -604,20 +771,45 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    parser.add_argument("--models", nargs="+", default=list(DEFAULT_MODELS))
-    parser.add_argument("--efforts", nargs="+", choices=EFFORTS, default=list(DEFAULT_EFFORTS))
+    parser.add_argument(
+        "--preset", choices=sorted(PRESETS), default="pilot1", help="default %(default)s"
+    )
+    parser.add_argument("--models", nargs="+", help="default: the preset's")
+    parser.add_argument("--efforts", nargs="+", choices=EFFORTS, help="default: the preset's")
     parser.add_argument("--variants", nargs="+", choices=VARIANTS, default=list(VARIANTS))
-    parser.add_argument("--tasks", nargs="+", default=list(PILOT_TASKS))
+    parser.add_argument("--tasks", nargs="+", help="default: the preset's")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--dry-run", action="store_true", help="print the plan and estimate only")
     parser.add_argument(
         "--max-usd",
         type=float,
         default=DEFAULT_MAX_USD,
-        help="stop before starting if the worst case is over this (default %(default)s)",
+        help="stop starting new runs once recorded spend reaches this (default %(default)s)",
     )
-    parser.add_argument("--out-dir", type=Path, default=DEFAULT_OUT_DIR)
-    return parser.parse_args(argv)
+    parser.add_argument(
+        "--max-worst-usd",
+        type=float,
+        default=None,
+        help="refuse to start if the plan's worst case is over this (default: --max-usd)",
+    )
+    parser.add_argument(
+        "--grade-jobs",
+        type=int,
+        default=DEFAULT_GRADE_JOBS,
+        help="programs graded in parallel (default %(default)s)",
+    )
+    parser.add_argument("--out-dir", type=Path, help="default: the preset's")
+    args = parser.parse_args(argv)
+    preset = PRESETS[args.preset]
+    args.models = args.models or list(preset.models)
+    args.efforts = args.efforts or list(preset.efforts)
+    args.tasks = args.tasks or list(preset.tasks)
+    args.out_dir = args.out_dir or preset.out_dir
+    if args.max_worst_usd is None:
+        args.max_worst_usd = args.max_usd
+    if args.grade_jobs < 1:
+        parser.error("--grade-jobs must be at least 1")
+    return args
 
 
 def main(
@@ -628,9 +820,11 @@ def main(
     chars: Callable[[str, Variant], int] | None = None,
     n_conditions: Callable[[str], int] | None = None,
     prices: dict[str, ModelPrice] | None = None,
-    caps: AgentCaps = PILOT_CAPS,
+    caps: AgentCaps | None = None,
 ) -> int:
     args = parse_args(argv)
+    preset = PRESETS[args.preset]
+    caps = caps or preset.caps
     try:
         tasks = check_dev_tasks(args.tasks)
     except TaskNotAllowed as exc:
@@ -653,6 +847,7 @@ def main(
         chars = real_chars
 
     est = estimate_plan(plan, chars, caps, prices)
+    print(f"Preset: {preset.name}; results in {args.out_dir}")
     print(
         f"Plan: {len(args.models)} models x {len(args.efforts)} efforts x "
         f"{len(args.variants)} variants x {len(tasks)} tasks = {len(plan)} runs, seed {args.seed}"
@@ -660,7 +855,15 @@ def main(
     print(f"Models: {', '.join(args.models)}; efforts: {', '.join(args.efforts)}")
     print(f"Tasks: {', '.join(tasks)}")
     print(format_estimate(est, caps))
+    if preset.grade_seconds:
+        print(format_grading(plan, preset.grade_seconds, args.grade_jobs))
     max_usd = Decimal(str(args.max_usd))
+    max_worst = Decimal(str(args.max_worst_usd))
+    print(
+        f"Spend stop: no new run once recorded spend reaches ${max_usd} "
+        f"({gbp(max_usd)}), so at most ${est.spend_bound(max_usd):.2f} "
+        f"({gbp(est.spend_bound(max_usd))}) in total."
+    )
     if est.unpriced_models:
         print(
             f"Stopped: no price in agent.config.PRICES for {', '.join(est.unpriced_models)}, "
@@ -668,13 +871,16 @@ def main(
             file=sys.stderr,
         )
         return 3
-    if est.worst_usd > max_usd:
+    if est.worst_usd > max_worst:
         print(
-            f"Stopped: worst case ${est.worst_usd:.2f} is over --max-usd ${max_usd}. "
-            "Lower the plan or caps, or raise --max-usd.",
+            ("Dry run; a real run would stop here: " if args.dry_run else "Stopped: ")
+            + f"worst case ${est.worst_usd:.2f} is over --max-worst-usd ${max_worst} "
+            "(defaults to --max-usd). Lower the plan or caps, or pass --max-worst-usd to "
+            "accept it; the --max-usd spend stop still applies.",
             file=sys.stderr,
         )
-        return 3
+        if not args.dry_run:
+            return 3
     runs_path = args.out_dir / "runs.jsonl"
     already = sum(attempts_left(p, read_runs(runs_path)) == 0 for p in plan)
     print(f"Already recorded: {already}/{len(plan)} runs in {runs_path}")
@@ -695,14 +901,15 @@ def main(
         from evals.grade_run import grade_record
 
         grader = grade_record
-    grades = grade_all(chosen, args.out_dir / "grades.jsonl", grader)
+    grades = grade_all(chosen, args.out_dir / "grades.jsonl", grader, jobs=args.grade_jobs)
 
     if n_conditions is None:
         from sim.catalog import official_condition_count
 
         n_conditions = official_condition_count
     counts = {t: n_conditions(t) for t in {r.task_id for r in chosen}}
-    summary = render_summary(summarize(chosen, grades, counts), caps)
+    title = "Pilot summary" if preset.name == "pilot1" else f"Pilot summary ({preset.name})"
+    summary = render_summary(summarize(chosen, grades, counts), caps, title)
     (args.out_dir / "summary.md").write_text(summary, encoding="utf-8")
     print(summary)
     print(f"Wrote {args.out_dir / 'summary.md'}")

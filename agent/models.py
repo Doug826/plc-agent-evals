@@ -49,7 +49,8 @@ class CheckCall(BaseModel):
 class RunRecord(BaseModel):
     """One agent run. Grading on official conditions is a separate step (evals.grade_run)."""
 
-    schema_version: Literal["agent-run/2"] = "agent-run/2"
+    # agent-run/3 adds the final-check fields; agent-run/2 records (pilot 1) still load.
+    schema_version: Literal["agent-run/2", "agent-run/3"] = "agent-run/3"
     run_id: str
     created_utc: str
 
@@ -93,6 +94,12 @@ class RunRecord(BaseModel):
     final_program_sha256: str | None
     final_from_last_check: bool  # B hit a cap: program taken from its last checked code
     final_matches_passing_check: bool | None  # B: final program is one that passed a check
+    final_check_calls: int = 0  # B: final answers run through the gate
+    final_check_failures: int = 0  # B: of those, how many failed
+    final_repair_turns: int = 0  # B: failed final checks sent back for a repair
+    # B: the recorded final program passed the gate (in the final check or an identical
+    # check_program call); False if it failed or a cap stopped the run before it passed.
+    final_check_passed: bool | None = None
 
 
 class ConditionGrade(BaseModel):
