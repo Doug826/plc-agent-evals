@@ -30,6 +30,13 @@ evaluator in memory, one index past the task's registered conditions:
   new index, and the wrapper's manifest re-check sees the raised count.
 
 One backend per process (PLCWorld's own rule), so each run gets a fresh process.
+
+A request with "op": "check" (no official_index or scenario) runs only PLCWorld's
+submission-profile gate for the task: the same Node script and contract file the
+task's backend runs in its "submission_profile" phase. It parses the ST (with the
+strict type profile) and applies the execution contract (one PROGRAM Main, the
+listed I/O with exact types, read-only inputs, supported FBs and functions). No
+plant is built and no condition is read. It prints {"result": {"ok": ..., "errors": [...]}}.
 """
 
 from __future__ import annotations
@@ -39,6 +46,7 @@ import hashlib
 import importlib
 import importlib.util
 import json
+import subprocess
 import sys
 import tempfile
 import traceback
@@ -179,12 +187,64 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+GATE_TIMEOUT_S = 15  # what PLCWorld's evaluators allow the gate
+
+
+def _gate_command(evaluator_dir: Path, task_id: str, row: dict[str, Any]) -> tuple[list[str], Path]:
+    """The gate command and contract file the task's own backend uses (see the module doc)."""
+    backend = row["backend"]
+    if backend == "common":
+        common = json.loads((evaluator_dir / "common" / "manifest.json").read_text())
+        task = {t["id"]: t for t in common["tasks"]}[task_id]
+        gate = evaluator_dir / "common" / "groups" / task["group"] / "runtime"
+        contract = evaluator_dir / "tasks" / task["suite"] / task["difficulty"] / task_id
+        return ["node", str(gate / "candidate_submission_gate.cjs")], contract / "contract.json"
+    if backend == "priority":
+        engine = evaluator_dir / "priority" / "runtime" / "engine"
+        contract = engine / "tasks" / task_id / "submission-contract.json"
+        return ["node", str(engine / "submission_gate.cjs")], contract
+    if backend == "motion":
+        motion = json.loads((evaluator_dir / "motion" / "manifest.json").read_text())
+        task = {t["id"]: t for t in motion["tasks"]}[task_id]
+        runtime = evaluator_dir / "motion" / "runtime"
+        gate = runtime / "dependencies" / task["implementation"] / "submission_gate.cjs"
+        contract = evaluator_dir / "motion" / task["package"] / "submission-contract.json"
+        return ["node", str(gate), str(runtime / "st_runtime" / "plc")], contract
+    raise ValueError("Unsupported backend: " + str(backend))
+
+
+def check(request: dict[str, Any]) -> dict[str, Any]:
+    """Run only the task's submission-profile gate on the program (no plant, no condition)."""
+    plcworld = Path(request["plcworld_dir"]).resolve()
+    evaluator_dir = plcworld / "evaluator"
+    task_id = str(request["task_id"])
+    ev = _load_evaluate(evaluator_dir)
+    rows = {r["id"]: r for r in ev.read(evaluator_dir / "manifest.json")["tasks"]}
+    if task_id not in rows:
+        raise ValueError("Unknown task: " + task_id)
+    ev.verify()
+    command, contract_file = _gate_command(evaluator_dir, task_id, rows[task_id])
+    contract = json.loads(contract_file.read_text(encoding="utf-8"))
+    proc = subprocess.run(
+        command,
+        input=json.dumps({"source": str(request["program"]), "contract": contract}),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+        timeout=GATE_TIMEOUT_S,
+    )
+    profile = json.loads(proc.stdout)
+    ev.verify()
+    return profile
+
+
 def main() -> None:
     out = sys.stdout
     try:
         request = json.loads(sys.stdin.read())
         with contextlib.redirect_stdout(sys.stderr):
-            result = run(request)
+            result = check(request) if request.get("op") == "check" else run(request)
         payload: dict[str, Any] = {"result": result}
     except Exception as exc:  # report, never hide
         payload = {

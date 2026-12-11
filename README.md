@@ -62,6 +62,48 @@ Integration tests run only when `PLCWORLD_DIR` is set:
 PLCWORLD_DIR=../PLCWorld uv run pytest -m integration
 ```
 
+## Cost/quality pilot
+
+`agent/pilot.py` runs variants A and B on 10 dev tasks with two cheap models at two reasoning efforts (80 runs), grades every program on all official conditions of its task, and writes `results/pilot/summary.md`: tokens, cost per run, time, success and safety per model, effort and variant, plus a projected cost for the full plan. Costs are USD list prices from `agent/config.py`; GBP figures use a fixed, approximate rate. It refuses test-split tasks and stops before starting if the worst-case cost is over `--max-usd` (default 8).
+
+To run it in WSL:
+
+1. Put your keys in `.env` in the repo root (git-ignored; never commit or print it):
+
+   ```sh
+   OPENAI_API_KEY=...
+   ANTHROPIC_API_KEY=...
+   ```
+
+2. Point at the PLCWorld clone and choose how the simulator runs:
+
+   ```sh
+   export PLCWORLD_DIR=../PLCWorld
+   export PLC_SIM_MODE=native   # default: needs python3 and node on PATH in WSL
+   # or: export PLC_SIM_MODE=docker   (runs PLCWorld's evaluator with docker compose; slower)
+   ```
+
+3. Install, check the plan and estimate, then run:
+
+   ```sh
+   uv sync
+   make pilot-dry
+   make pilot
+   ```
+
+`make pilot` loads `.env` through `uv run --env-file .env`. It is resumable: run it again after an interruption and it skips recorded runs and grades. A model error is retried once, never more. Pass other options with `PILOT_ARGS`, e.g. `make pilot PILOT_ARGS="--efforts low --max-usd 4"`; see `uv run python -m agent.pilot --help`. One run on its own: `uv run --env-file .env python -m agent.run --variant B --task MAT-E10 --model anthropic:claude-haiku-5-5 --effort low --seed 1`.
+
+### Hard pilot
+
+`--preset hard` runs A and B on 8 dev tasks that GPT-5.5 failed in PLCWorld's released records (MAT-H01, MAT-H07, MOT-H04, MOT-H09, MOT-H11, MOT-M04, MOT-M13, MOT-M19) with `anthropic:claude-haiku-5-5`, `openai:gpt-6.1-terra` and `anthropic:claude-sonnet-5-5` at medium effort, seed 1: 48 runs, written to `results/pilot-hard/` (pilot 1 stays in `results/pilot/`). It allows 32768 output tokens per request, 4 requests, 2 repairs and 120,000 tokens per run. In B, every final answer also goes through the check; a failing one is sent back for a repair while the caps allow, and the summary has a final-check table per model.
+
+```sh
+make pilot-hard-dry                                   # plan, cost estimate, expected grading time
+make pilot-hard PILOT_ARGS="--max-worst-usd 20"       # run, grade, summarise
+```
+
+The worst case (every request at the full output cap) is over the default `--max-usd` of 8 USD, so a real run refuses to start unless you accept it with `--max-worst-usd`. Spending still stops once recorded spend reaches `--max-usd`; the dry run prints the most it can then spend (`--max-usd` plus one run). Grading the hard tasks is slow (each Hard condition takes about 1 to 1.5 minutes), so programs are graded two at a time by default (`--grade-jobs`); the dry run prints the expected grading time. Grading is resumable: run the same command again after an interruption.
+
 ## Credits
 
 Built on [PLCWorld](https://github.com/yunji0516/PLCWorld), described in the [PLCWorld paper, arXiv:2610.02982](https://arxiv.org/abs/2610.02982). This project uses PLCWorld commit `85e3537` and is not an official PLCWorld project.
