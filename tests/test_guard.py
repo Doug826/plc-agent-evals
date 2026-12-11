@@ -18,7 +18,7 @@ import pytest
 from sim import SimConfig, guard, run
 from sim.cache import cache_key
 from sim.models import RunResult
-from sim.ranges import RANGES, checked_by_consistency, number
+from sim.ranges import RANGES, UNRESOLVED, checked_by_consistency, number
 
 V = "test-commit"
 
@@ -198,19 +198,89 @@ def test_every_task_loads_its_official_scenarios() -> None:
         assert len(guard._official_scenarios(PLCWORLD, row["id"])) == row["conditions"]
 
 
+def _has(scenario: dict[str, Any], path: str) -> bool:
+    try:
+        _get(scenario, path)
+    except (KeyError, TypeError):
+        return False
+    return True
+
+
 @pytest.mark.integration
 @needs_plcworld
 @pytest.mark.parametrize("task_id", sorted(RANGES))
 def test_rebuilding_each_official_from_its_values_gives_it_back(task_id: str) -> None:
     """build_condition must reproduce an official condition exactly (id aside) from
-    just its settable values, or the fixed fields or the derive hook are wrong."""
+    just its settable values, or the fixed fields or the derive hook are wrong.
+
+    An official that leaves out an optional settable field (the task default applies)
+    cannot be rebuilt from values, so it is checked as it stands instead: the rules
+    must still accept it. A failure here can mean an official value lies outside the
+    range read from the prompt; do not widen the range to fit, flag it for review.
+    """
+    if task_id in UNRESOLVED:
+        pytest.skip(f"unresolved fields: {', '.join(UNRESOLVED[task_id])}")
     assert PLCWORLD is not None
     config = _config()
+    settable = RANGES[task_id].settable()
     for official in guard._official_scenarios(PLCWORLD, task_id):
-        values = {p: _get(official, p) for p in RANGES[task_id].settable()}
+        as_neutral = {**official, "id": guard.NEUTRAL_ID}
+        if not all(_has(official, p) for p in settable):
+            guard.check_condition(task_id, as_neutral, config=config)
+            continue
+        values = {p: _get(official, p) for p in settable}
         built = guard.build_condition(task_id, values, config=config)
-        assert built == {**official, "id": guard.NEUTRAL_ID}
+        assert built == as_neutral
         guard.check_condition(task_id, built, config=config)
+
+
+def test_unresolved_tasks_have_no_rule_for_their_unresolved_fields() -> None:
+    for task_id, paths in UNRESOLVED.items():
+        assert task_id in RANGES
+        for path in paths:
+            assert path not in RANGES[task_id].rules, (task_id, path)
+
+
+def test_unresolved_tasks_reject_every_condition() -> None:
+    for task_id in UNRESOLVED:
+        consistency = RANGES[task_id].consistency
+        assert consistency is not None and consistency({}), task_id
+
+
+def test_material_and_motion_combination_checks() -> None:
+    from sim.ranges_material import MATERIAL
+    from sim.ranges_motion import MOTION
+
+    m15 = MATERIAL["MAT-M15"].consistency
+    assert m15 is not None
+    assert m15({"parameters": {"return_one": True, "partial_entry": True}})
+    assert m15({"parameters": {"return_one": True, "partial_entry": False}}) is None
+    h02 = MATERIAL["MAT-H02"].consistency
+    assert h02 is not None
+    assert h02({"parameters": {"orders_a": [20, 10], "orders_b": [0, 1]}})
+    assert h02({"parameters": {"orders_a": [0, 10], "orders_b": [5, 5]}}) is None
+    e12 = MOTION["MOT-E12"].consistency
+    assert e12 is not None
+    assert e12({"initial": {"b": 120, "target": 150}})
+    assert e12({"initial": {"b": 150, "target": 150}}) is None
+
+
+def test_request_stimulus_takes_request_words_and_adds_the_start_pulse() -> None:
+    m01 = RANGES["MAT-M01"]
+    rule, derive = m01.rules["stimulus"], m01.derive
+    assert derive is not None
+    scenario: dict[str, Any] = {"stimulus": [{"scan": 0, "set": {"D10": 250}}]}
+    derive(scenario)
+    assert len(scenario["stimulus"]) == 3 and rule(scenario["stimulus"]) is None
+    assert rule([{"scan": 0, "set": {"D10": 500}}]) is not None  # not derived: refused
+    moved = [{"scan": 0, "set": {"D10": 250}}, *scenario["stimulus"][1:]]
+    moved[1] = {"scan": moved[1]["scan"] + 1, "set": {"X10": 1}}
+    assert rule(moved) is not None
+    m05 = RANGES["MAT-M05"].rules["stimulus"]
+    pulse = scenario["stimulus"][1:]
+    ok = {"D10": 4, "D11": 0, "D12": 1, "D13": 1, "D14": 0}
+    assert m05([{"scan": 0, "set": ok}, *pulse]) is None
+    assert m05([{"scan": 0, "set": {**ok, "D11": 1}}, *pulse]) is not None
 
 
 @pytest.mark.integration
@@ -255,3 +325,33 @@ def test_built_copy_scores_exactly_like_the_official_run() -> None:
     assert custom.task_success == official.task_success
     assert custom.trace_sha256 == official.trace_sha256
     assert guard.filter_for_agent(custom)["outcome"] == "passed"
+
+
+# ---------- fixes from the independent range reviews ----------
+
+
+def test_mot_e03_check_includes_coast_and_command_cap() -> None:
+    consistency = RANGES["MOT-E03"].consistency
+    assert consistency is not None
+    # 800 mm/s: 32 mm coasting + 80 mm braking at 4000 mm/s^2 = 112 mm needed.
+    assert consistency({"initial": {"s": -340, "s_velocity": 800, "limit": -230}})
+    assert consistency({"initial": {"s": -350, "s_velocity": 800, "limit": -230}}) is None
+
+
+def test_mot_m19_lane_is_one_of_the_two_grooves() -> None:
+    lane = RANGES["MOT-M19"].rules["request/lane"]
+    assert lane(40) is None and lane(100) is None and lane(70)
+
+
+def test_mot_e14_hook_must_be_swaying() -> None:
+    consistency = RANGES["MOT-E14"].consistency
+    assert consistency is not None
+    assert consistency({"initial": {"c": 0, "c_velocity": 0}})
+    assert consistency({"initial": {"c": 0, "c_velocity": 2.5}}) is None
+
+
+def test_mat_h09_goals_fit_the_stock() -> None:
+    consistency = RANGES["MAT-H09"].consistency
+    assert consistency is not None
+    assert consistency({"parameters": {"goals": [95] * 6}})
+    assert consistency({"parameters": {"goals": [90] * 6}}) is None
