@@ -1,4 +1,4 @@
-.PHONY: install lint format typecheck test check eval pilot pilot-dry pilot-hard pilot-hard-dry
+.PHONY: install lint format typecheck test check ci eval pilot pilot-dry pilot-hard pilot-hard-dry
 
 install:
 	uv sync
@@ -18,6 +18,9 @@ test:
 	uv run pytest
 
 check: lint typecheck test
+
+ci:
+	./scripts/ci.sh
 
 eval:
 	@echo "make eval is not implemented yet (it arrives with the wrapper and agent)."

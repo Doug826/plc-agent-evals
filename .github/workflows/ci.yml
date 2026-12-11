@@ -10,19 +10,20 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
           enable-cache: true
-      - name: Install
-        run: uv sync --locked
-      - name: Ruff
-        run: |
-          uv run ruff check .
-          uv run ruff format --check .
-      - name: Pyright
-        run: uv run pyright
-      - name: Tests
-        run: uv run pytest
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache PLCWorld clone
+        uses: actions/cache@v4
+        with:
+          path: .cache/plcworld
+          key: plcworld-85e3537138df77e710fece9e64440b8cdead00bc
+      - name: Full check
+        run: make ci

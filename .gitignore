@@ -20,3 +20,6 @@ build/
 dist/
 *.egg-info/
 .DS_Store
+
+# PLCWorld clone cache (make ci)
+.cache/
