@@ -62,6 +62,37 @@ Integration tests run only when `PLCWORLD_DIR` is set:
 PLCWORLD_DIR=../PLCWorld uv run pytest -m integration
 ```
 
+## Cost/quality pilot
+
+`agent/pilot.py` runs variants A and B on 10 dev tasks with two cheap models at two reasoning efforts (80 runs), grades every program on all official conditions of its task, and writes `results/pilot/summary.md`: tokens, cost per run, time, success and safety per model, effort and variant, plus a projected cost for the full plan. Costs are USD list prices from `agent/config.py`; GBP figures use a fixed, approximate rate. It refuses test-split tasks and stops before starting if the worst-case cost is over `--max-usd` (default 8).
+
+To run it in WSL:
+
+1. Put your keys in `.env` in the repo root (git-ignored; never commit or print it):
+
+   ```sh
+   OPENAI_API_KEY=...
+   ANTHROPIC_API_KEY=...
+   ```
+
+2. Point at the PLCWorld clone and choose how the simulator runs:
+
+   ```sh
+   export PLCWORLD_DIR=../PLCWorld
+   export PLC_SIM_MODE=native   # default: needs python3 and node on PATH in WSL
+   # or: export PLC_SIM_MODE=docker   (runs PLCWorld's evaluator with docker compose; slower)
+   ```
+
+3. Install, check the plan and estimate, then run:
+
+   ```sh
+   uv sync
+   make pilot-dry
+   make pilot
+   ```
+
+`make pilot` loads `.env` through `uv run --env-file .env`. It is resumable: run it again after an interruption and it skips recorded runs and grades. A model error is retried once, never more. Pass other options with `PILOT_ARGS`, e.g. `make pilot PILOT_ARGS="--efforts low --max-usd 4"`; see `uv run python -m agent.pilot --help`. One run on its own: `uv run --env-file .env python -m agent.run --variant B --task MAT-E10 --model anthropic:claude-haiku-5-5 --effort low --seed 1`.
+
 ## Credits
 
 Built on [PLCWorld](https://github.com/yunji0516/PLCWorld), described in the [PLCWorld paper, arXiv:2610.02982](https://arxiv.org/abs/2610.02982). This project uses PLCWorld commit `85e3537` and is not an official PLCWorld project.

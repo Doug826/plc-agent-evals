@@ -36,7 +36,8 @@ from pydantic_ai.messages import ModelMessage, ModelResponse, ToolCallPart
 from pydantic_ai.models import Model
 
 import sim
-from agent.config import DEFAULT_CAPS, AgentCaps, ModelPrice, Variant, cost_gbp
+from agent.config import DEFAULT_CAPS, AgentCaps, ModelPrice, TokenUsage, Variant, cost_usd
+from agent.effort import Effort, map_effort
 from agent.models import CheckCall, FinalAnswer, RunRecord, RunStatus
 from agent.prompt import AssembledPrompt, assemble
 from agent.public_inputs import load_public_task
@@ -132,19 +133,31 @@ def build_agent(variant: Variant, prompt: AssembledPrompt) -> Agent[Deps, FinalA
     )
 
 
-def model_settings(caps: AgentCaps, seed: int | None, temperature: float | None) -> ModelSettings:
+def model_settings(
+    caps: AgentCaps,
+    seed: int | None,
+    temperature: float | None,
+    extra: dict[str, Any] | None = None,
+) -> ModelSettings:
     settings = ModelSettings(max_tokens=caps.max_output_tokens)
     if seed is not None:
         settings["seed"] = seed
     if temperature is not None:
         settings["temperature"] = temperature
+    for key, value in (extra or {}).items():
+        settings[key] = value
     return settings
 
 
-def _usage(messages: Sequence[ModelMessage]) -> tuple[int, int, int, int, list[str]]:
+def _usage(messages: Sequence[ModelMessage]) -> tuple[int, TokenUsage, int, list[str]]:
     responses = [m for m in messages if isinstance(m, ModelResponse)]
-    input_tokens = sum(r.usage.input_tokens for r in responses)
-    output_tokens = sum(r.usage.output_tokens for r in responses)
+    usage = TokenUsage(
+        input_tokens=sum(r.usage.input_tokens for r in responses),
+        output_tokens=sum(r.usage.output_tokens for r in responses),
+        cache_read_tokens=sum(r.usage.cache_read_tokens for r in responses),
+        cache_write_tokens=sum(r.usage.cache_write_tokens for r in responses),
+        reasoning_tokens=sum(r.usage.output_reasoning_tokens for r in responses),
+    )
     tool_calls = sum(
         1
         for r in responses
@@ -152,7 +165,7 @@ def _usage(messages: Sequence[ModelMessage]) -> tuple[int, int, int, int, list[s
         if isinstance(p, ToolCallPart) and p.tool_name == CHECK_TOOL
     )
     model_ids = sorted({r.model_name for r in responses if r.model_name})
-    return len(responses), input_tokens, output_tokens, tool_calls, model_ids
+    return len(responses), usage, tool_calls, model_ids
 
 
 def _error_text(exc: BaseException) -> str:
@@ -176,6 +189,7 @@ def run_agent(
     *,
     seed: int | None,
     temperature: float | None = None,
+    effort: Effort | None = None,
     caps: AgentCaps = DEFAULT_CAPS,
     plcworld_dir: Path | None = None,
     checker: Checker | None = None,
@@ -193,7 +207,8 @@ def run_agent(
     )
     agent = build_agent(variant, prompt)
     deps = Deps(task_id=task_id, caps=caps, checker=checker or default_checker)
-    settings = model_settings(caps, seed, temperature)
+    effort_map = map_effort(model, effort)
+    settings = model_settings(caps, seed, temperature, effort_map.settings)
     limits = UsageLimits(
         request_limit=caps.max_model_requests, total_tokens_limit=caps.max_total_tokens
     )
@@ -225,8 +240,8 @@ def run_agent(
         final = FinalAnswer(program=deps.last_program)
         from_last_check = True
 
-    turns, input_tokens, output_tokens, tool_calls, model_ids = _usage(messages)
-    usage_reported = input_tokens + output_tokens > 0
+    turns, usage, tool_calls, model_ids = _usage(messages)
+    usage_reported = usage.input_tokens + usage.output_tokens > 0
     label = model_label(model)
     final_sha = sha256_text(final.program) if final is not None else None
     record = RunRecord(
@@ -246,7 +261,9 @@ def run_agent(
         user_sha256=prompt.user_sha256,
         seed=seed,
         temperature=temperature,
-        settings_warnings=sorted({str(w.message) for w in caught}),
+        effort=effort,
+        effort_sent=effort_map.sent,
+        settings_warnings=sorted({*effort_map.warnings, *(str(w.message) for w in caught)}),
         caps=caps.to_dict(),
         status=status,
         error=error,
@@ -254,11 +271,14 @@ def run_agent(
         tool_calls=tool_calls,
         checks=deps.checks,
         repairs=deps.repairs,
-        input_tokens=input_tokens,
-        output_tokens=output_tokens,
-        total_tokens=input_tokens + output_tokens,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        total_tokens=usage.input_tokens + usage.output_tokens,
+        cache_read_tokens=usage.cache_read_tokens,
+        cache_write_tokens=usage.cache_write_tokens,
+        reasoning_tokens=usage.reasoning_tokens,
         usage_reported=usage_reported,
-        cost_gbp=cost_gbp(label, input_tokens, output_tokens, usage_reported, prices),
+        cost_usd=cost_usd(label, usage, usage_reported, prices),
         duration_s=duration,
         final=final,
         final_program_sha256=final_sha,

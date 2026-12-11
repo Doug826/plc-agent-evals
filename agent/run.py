@@ -20,6 +20,7 @@ from pathlib import Path
 from pydantic_ai.messages import ModelMessagesTypeAdapter
 
 from agent.config import DEFAULT_CAPS, VARIANTS
+from agent.effort import EFFORTS
 from agent.models import RunRecord
 from agent.repo import REPO_ROOT, TaskNotAllowed, check_task_allowed
 
@@ -35,6 +36,9 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
         "--model", required=True, help='pydantic-ai model string, e.g. "openai:<model-id>"'
     )
     parser.add_argument("--seed", required=True, type=int)
+    parser.add_argument(
+        "--effort", choices=EFFORTS, default=None, help="reasoning effort; omit to not send one"
+    )
     parser.add_argument("--temperature", type=float, default=None, help="omit to not send one")
     parser.add_argument("--allow-test", action="store_true", help="needs docs/analysis-plan.md")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT, help="JSONL file to append to")
@@ -69,6 +73,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.model,
         seed=args.seed,
         temperature=args.temperature,
+        effort=args.effort,
         caps=DEFAULT_CAPS,
     )
     append_record(record, args.out)
@@ -79,7 +84,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         f"{record.run_id} {record.variant} {record.task_id} status={record.status} "
         f"turns={record.turns} repairs={record.repairs} tokens={record.total_tokens} "
-        f"cost_gbp={record.cost_gbp}"
+        f"cost_usd={record.cost_usd}"
     )
     return 0 if record.status == "ok" else 1
 

@@ -29,7 +29,7 @@ from pydantic_ai.models.function import AgentInfo, FunctionModel
 from pydantic_ai.models.test import TestModel
 
 import sim
-from agent.config import AgentCaps, ModelPrice, cost_gbp
+from agent.config import AgentCaps, ModelPrice, TokenUsage, cost_usd
 from agent.core import CHECK_TOOL, REFUSED_NOTE, run_agent
 from agent.models import FinalAnswer, RunRecord
 from agent.public_inputs import PublicInputError, load_public_task
@@ -331,7 +331,7 @@ def test_run_record_has_every_field(fake_plcworld: Path) -> None:
     assert len(data["prompt_hash"]) == 64
     assert data["seed"] == 11 and data["variant"] == "A" and data["task_id"] == "MAT-E01"
     assert data["usage_reported"] is True
-    assert "cost_gbp" in data  # None until Doug sets real prices
+    assert "cost_usd" in data  # None for a model with no price (TestModel)
 
 
 def test_prompt_hash_differs_by_variant(fake_plcworld: Path) -> None:
@@ -346,10 +346,40 @@ def test_prompt_hash_differs_by_variant(fake_plcworld: Path) -> None:
 
 def test_cost_from_price_table() -> None:
     prices = {"openai:m": ModelPrice(Decimal("2"), Decimal("8"))}
-    assert cost_gbp("openai:m", 1_000_000, 500_000, True, prices) == Decimal("6")
-    assert cost_gbp("openai:m", 10, 10, False, prices) is None
-    assert cost_gbp("openai:other", 10, 10, True, prices) is None
-    assert cost_gbp("openai:m", 10, 10, True, {"openai:m": ModelPrice()}) is None
+    usage = TokenUsage(input_tokens=1_000_000, output_tokens=500_000)
+    assert cost_usd("openai:m", usage, True, prices) == Decimal("6")
+    small = TokenUsage(input_tokens=10, output_tokens=10)
+    assert cost_usd("openai:m", small, False, prices) is None
+    assert cost_usd("openai:other", small, True, prices) is None
+    assert cost_usd("openai:m", small, True, {"openai:m": ModelPrice()}) is None
+
+
+def test_cost_counts_cached_and_reasoning_tokens() -> None:
+    price = ModelPrice(Decimal("1"), Decimal("5"), cached_input_per_mtok_usd=Decimal("0.05"))
+    prices = {"openai:m": price}
+    # 1M input of which 400k cache reads; 200k output of which 150k reasoning.
+    usage = TokenUsage(
+        input_tokens=1_000_000,
+        output_tokens=200_000,
+        cache_read_tokens=400_000,
+        reasoning_tokens=150_000,
+    )
+    # 600k x $1 + 400k x $0.05 + 200k x $5 (reasoning is inside output, billed once)
+    assert cost_usd("openai:m", usage, True, prices) == Decimal("1.62")
+    # No cached price set: cache reads and writes bill at the input rate.
+    plain = {"openai:m": ModelPrice(Decimal("1"), Decimal("5"))}
+    usage_w = TokenUsage(input_tokens=1_000_000, output_tokens=0, cache_write_tokens=300_000)
+    assert cost_usd("openai:m", usage_w, True, plain) == Decimal("1")
+
+
+def test_real_price_table_has_pilot_models() -> None:
+    from agent.config import PRICES
+
+    haiku = PRICES["anthropic:claude-haiku-5-5"]
+    assert haiku.input_per_mtok_usd == Decimal("0.10")
+    assert haiku.output_per_mtok_usd == Decimal("0.50")
+    terra = PRICES["openai:gpt-6.1-terra"]
+    assert terra.cached_input_per_mtok_usd == Decimal("0.05")
 
 
 def test_cost_recorded_when_price_set(fake_plcworld: Path) -> None:
@@ -358,7 +388,7 @@ def test_cost_recorded_when_price_set(fake_plcworld: Path) -> None:
     record, _ = run_agent(
         "A", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=fake_plcworld, prices=prices
     )
-    assert record.cost_gbp == Decimal(record.total_tokens) / Decimal(1_000_000)
+    assert record.cost_usd == Decimal(record.total_tokens) / Decimal(1_000_000)
 
 
 def test_final_answer_schema() -> None:

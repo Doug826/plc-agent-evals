@@ -110,7 +110,7 @@ def _record(program: str | None) -> RunRecord:
         output_tokens=1,
         total_tokens=2,
         usage_reported=True,
-        cost_gbp=None,
+        cost_usd=None,
         duration_s=0.1,
         final=FinalAnswer(program=program) if program is not None else None,
         final_program_sha256=None,

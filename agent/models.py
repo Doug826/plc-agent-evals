@@ -49,7 +49,7 @@ class CheckCall(BaseModel):
 class RunRecord(BaseModel):
     """One agent run. Grading on official conditions is a separate step (evals.grade_run)."""
 
-    schema_version: Literal["agent-run/1"] = "agent-run/1"
+    schema_version: Literal["agent-run/2"] = "agent-run/2"
     run_id: str
     created_utc: str
 
@@ -68,7 +68,9 @@ class RunRecord(BaseModel):
     user_sha256: str
     seed: int | None
     temperature: float | None
-    settings_warnings: list[str]  # e.g. a provider that ignores seed
+    effort: Literal["low", "medium", "high"] | None = None  # reasoning effort asked for
+    effort_sent: str | None = None  # what the effort became on the wire, or None if not sent
+    settings_warnings: list[str]  # e.g. a provider that ignores seed, or an effort not sent
     caps: dict[str, Any]
 
     status: RunStatus
@@ -80,8 +82,11 @@ class RunRecord(BaseModel):
     input_tokens: int
     output_tokens: int
     total_tokens: int
+    cache_read_tokens: int = 0  # included in input_tokens
+    cache_write_tokens: int = 0  # included in input_tokens
+    reasoning_tokens: int = 0  # included in output_tokens (billed as output)
     usage_reported: bool
-    cost_gbp: Decimal | None
+    cost_usd: Decimal | None  # list price in USD (agent.config.PRICES); None if not priced
     duration_s: float
 
     final: FinalAnswer | None

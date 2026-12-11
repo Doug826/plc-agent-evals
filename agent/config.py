@@ -1,4 +1,4 @@
-"""Agent settings shared by variants B and C: caps and the price table.
+"""Agent settings shared by variants B and C: caps and the price table (USD).
 
 Every number marked TO BE FIXED BY DOUG is a placeholder chosen only so the code
 runs. Nothing here picks a model: the model is always passed in as a config
@@ -52,35 +52,75 @@ DEFAULT_CAPS = AgentCaps(
 
 @dataclass(frozen=True)
 class ModelPrice:
-    """Price in GBP per million tokens. None means not set: no cost is computed."""
+    """List price in USD (the providers' currency) per million tokens. None means not set.
 
-    input_per_mtok_gbp: Decimal | None = None
-    output_per_mtok_gbp: Decimal | None = None
+    cached_input: price of a cache read. None bills cache reads at the input rate.
+    cache_write: price of a cache write. None bills cache writes at the input rate.
+    Reasoning/thinking tokens are part of output tokens and bill at the output rate.
+    """
+
+    input_per_mtok_usd: Decimal | None = None
+    output_per_mtok_usd: Decimal | None = None
+    cached_input_per_mtok_usd: Decimal | None = None
+    cache_write_per_mtok_usd: Decimal | None = None
 
 
-# TO BE FIXED BY DOUG: keys are the exact model config strings passed with --model.
-# These are placeholders, NOT real prices. With None, run records get cost_gbp=None.
+# Standard-tier list prices, USD per million tokens, checked by Doug on 11 Dec 2026.
+# Keys are the exact model config strings passed with --model / --models.
+# Anthropic cache read/write prices were not part of that check, so they stay None
+# (billed at the input rate); runs record cache tokens so this can be seen.
+PRICES_CHECKED = "2026-12-11"
 PRICES: dict[str, ModelPrice] = {
-    "openai:MODEL-ID-TO-BE-FIXED-BY-DOUG": ModelPrice(),
-    "anthropic:MODEL-ID-TO-BE-FIXED-BY-DOUG": ModelPrice(),
+    "anthropic:claude-haiku-5-5": ModelPrice(Decimal("0.10"), Decimal("0.50")),
+    "anthropic:claude-sonnet-5-5": ModelPrice(Decimal("2"), Decimal("10")),
+    "anthropic:claude-opus-5-5": ModelPrice(Decimal("4"), Decimal("20")),
+    "openai:gpt-6.1-terra": ModelPrice(
+        Decimal("1.00"), Decimal("5.00"), cached_input_per_mtok_usd=Decimal("0.05")
+    ),
 }
 
+# APPROXIMATE, for reporting only: a fixed USD->GBP rate, not a live one. Costs are
+# always recorded in USD; summaries show GBP = USD x this rate. Update by hand.
+USD_TO_GBP_APPROX = Decimal("0.75")
 
-def cost_gbp(
+
+@dataclass(frozen=True)
+class TokenUsage:
+    """Token counts for one run, using pydantic-ai's conventions.
+
+    input_tokens includes cache reads and writes; output_tokens includes reasoning.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+    reasoning_tokens: int = 0
+
+
+def cost_usd(
     model: str,
-    input_tokens: int,
-    output_tokens: int,
+    usage: TokenUsage,
     usage_reported: bool,
     prices: dict[str, ModelPrice] | None = None,
 ) -> Decimal | None:
-    """Cost of one run from the price table, or None if usage or prices are missing."""
+    """Cost of one run in USD from the price table, or None if usage or prices are missing."""
     price = (PRICES if prices is None else prices).get(model)
     if not usage_reported or price is None:
         return None
-    if price.input_per_mtok_gbp is None or price.output_per_mtok_gbp is None:
+    if price.input_per_mtok_usd is None or price.output_per_mtok_usd is None:
         return None
-    million = Decimal(1_000_000)
-    return (
-        Decimal(input_tokens) * price.input_per_mtok_gbp
-        + Decimal(output_tokens) * price.output_per_mtok_gbp
-    ) / million
+    read_price = price.cached_input_per_mtok_usd or price.input_per_mtok_usd
+    write_price = price.cache_write_per_mtok_usd or price.input_per_mtok_usd
+    uncached = max(usage.input_tokens - usage.cache_read_tokens - usage.cache_write_tokens, 0)
+    total = (
+        Decimal(uncached) * price.input_per_mtok_usd
+        + Decimal(usage.cache_read_tokens) * read_price
+        + Decimal(usage.cache_write_tokens) * write_price
+        + Decimal(usage.output_tokens) * price.output_per_mtok_usd
+    )
+    return total / Decimal(1_000_000)
+
+
+def usd_to_gbp_approx(usd: Decimal | float) -> Decimal:
+    return Decimal(str(usd)) * USD_TO_GBP_APPROX
