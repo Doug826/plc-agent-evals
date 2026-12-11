@@ -48,6 +48,10 @@ docker compose run --rm evaluator    # smoke check
 docker compose run --rm evaluator python3 evaluator/evaluate.py <TASK> <program.st> --output <new-dir> --keep-traces
 ```
 
+## Reviewing changes
+
+Grade every change against REVIEW.md, after `make ci` passes.
+
 ## Conventions
 
 - Python 3.11+, type hints everywhere, pyright clean, formatted with ruff.
