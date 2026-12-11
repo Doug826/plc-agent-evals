@@ -11,8 +11,8 @@ from dataclasses import asdict, dataclass
 from decimal import Decimal
 from typing import Any, Literal
 
-Variant = Literal["A", "B"]
-VARIANTS: tuple[Variant, ...] = ("A", "B")
+Variant = Literal["A", "B", "C"]
+VARIANTS: tuple[Variant, ...] = ("A", "B", "C")
 
 
 @dataclass(frozen=True)
@@ -23,16 +23,26 @@ class AgentCaps:
     max_repairs: check_program calls allowed after a check that found errors.
     max_output_tokens: per-request output cap sent to the provider (ModelSettings.max_tokens).
     max_total_tokens: tokens per run over all requests, or None for no run-level cap.
+    max_simulate_calls: simulate calls per run (C only; B and A never use it). A call the
+        guard rejects counts; a call on a task with no simulation does not. Every
+        simulate call also happens inside a model request, so max_model_requests and
+        max_total_tokens bound C exactly as they bound B.
     """
 
     max_model_requests: int
     max_repairs: int
     max_output_tokens: int
     max_total_tokens: int | None
+    max_simulate_calls: int = 4  # TO BE FIXED BY DOUG (placeholder)
 
     def __post_init__(self) -> None:
-        if self.max_model_requests < 1 or self.max_repairs < 0 or self.max_output_tokens < 1:
-            raise ValueError("caps must be positive (max_repairs may be 0)")
+        if (
+            self.max_model_requests < 1
+            or self.max_repairs < 0
+            or self.max_output_tokens < 1
+            or self.max_simulate_calls < 0
+        ):
+            raise ValueError("caps must be positive (max_repairs, max_simulate_calls may be 0)")
         if self.max_total_tokens is not None and self.max_total_tokens < 1:
             raise ValueError("max_total_tokens must be positive or None")
 
@@ -40,13 +50,15 @@ class AgentCaps:
         return asdict(self)
 
 
-# TO BE FIXED BY DOUG: placeholder caps for B (and later C). 32768 output tokens
-# matches the default of PLCWorld's scripts/generate_once.py; the others are guesses.
+# TO BE FIXED BY DOUG: placeholder caps for B and C (C uses this same caps object).
+# 32768 output tokens matches the default of PLCWorld's scripts/generate_once.py;
+# the others are guesses.
 DEFAULT_CAPS = AgentCaps(
     max_model_requests=8,  # TO BE FIXED BY DOUG
     max_repairs=3,  # TO BE FIXED BY DOUG
     max_output_tokens=32768,  # TO BE FIXED BY DOUG
     max_total_tokens=None,  # TO BE FIXED BY DOUG
+    max_simulate_calls=4,  # TO BE FIXED BY DOUG
 )
 
 

@@ -1,0 +1,7 @@
+Simulation tool
+- You may call simulate(code, values) to run a complete program in the plant simulator on a condition you design. "values" is an object that gives a value for every settable field listed in the tool's description, keyed by its path (for example {{"group/field": 5}}). Every other part of the condition is filled in for you.
+- Each value must lie inside the range the task specification states for it. A condition outside the ranges, or one whose values disagree with each other, is rejected with a short reason, and a rejected call still uses one of your simulate calls.
+- simulate returns whether the run passed, whether a safety requirement was violated, a short list of general problem categories when it failed, and the error if your program could not run. It does not show traces or internal checks.
+- Design varied conditions that cover the stated ranges, including values at or near the edges of each range and combinations that stress the timing of your logic. Do not test only one typical condition.
+- Your program is graded afterwards on other conditions that you will not see, so a pass on your own conditions is evidence, not proof. Write the control logic from the specification, not to fit the conditions you tried.
+- You may call simulate at most {max_simulate_calls} times. Each call also uses a model request from the {max_model_requests} you have, so leave enough requests to submit your final answer.
