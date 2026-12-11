@@ -1,4 +1,5 @@
-"""Pytest hooks. REQUIRE_PLCWORLD=1 turns the PLCWorld integration skips into failures."""
+"""Pytest hooks. Under REQUIRE_PLCWORLD=1 (set by `make ci`) any skip is a failure, and the
+session fails unless integration tests actually ran and passed."""
 
 from __future__ import annotations
 
@@ -25,6 +26,17 @@ def pytest_sessionstart(session: pytest.Session) -> None:
 def pytest_runtest_makereport(item: pytest.Item, call: pytest.CallInfo[None]):  # type: ignore[no-untyped-def]
     outcome = yield
     rep = outcome.get_result()
-    if _REQUIRED and rep.skipped and "PLCWORLD_DIR" in str(rep.longrepr):
+    if _REQUIRED and rep.skipped:
         rep.outcome = "failed"
-        rep.longrepr = "REQUIRE_PLCWORLD=1: PLCWorld integration test was skipped"
+        rep.longrepr = f"REQUIRE_PLCWORLD=1: no test may skip ({rep.longrepr})"
+    if rep.when == "call" and rep.passed and item.get_closest_marker("integration"):
+        _passed_integration.append(item.nodeid)
+
+
+_passed_integration: list[str] = []
+
+
+def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
+    if _REQUIRED and exitstatus == 0 and not _passed_integration:
+        session.exitstatus = 1
+        print("\nREQUIRE_PLCWORLD=1: no integration test ran and passed")

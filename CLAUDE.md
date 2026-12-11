@@ -33,7 +33,7 @@ PLCWorld is a separate clone next to this repo (../PLCWorld). Call it; don't cop
 
 ```bash
 uv sync                              # install
-uv run pytest                        # tests
+uv run pytest                        # tests (PLCWorld tests skip; make ci is the check that counts)
 uv run ruff check . && uv run ruff format .
 uv run pyright                       # type checks
 uv run pre-commit run --all-files
@@ -56,7 +56,7 @@ Grade every change against REVIEW.md, after `make ci` passes.
 
 - Python 3.11+, type hints everywhere, pyright clean, formatted with ruff.
 - uv with a committed lockfile. Pin the Docker image and the dataset version.
-- Every result row records the git commit, dataset version, exact model ID, prompt hash, seed, variant, task ID, condition ID, cost and duration.
+- Every result row records the git commit, dataset version, exact model ID, prompt hash, seed, reasoning effort, variant, task ID, condition ID, cost and duration.
 - Cache simulator results by a hash of program, task and condition.
 - Small commits. Run the tests, ruff and pyright before committing.
 

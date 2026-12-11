@@ -10,6 +10,7 @@ permissions:
 jobs:
   checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -23,6 +24,6 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .cache/plcworld
-          key: plcworld-85e3537
+          key: plcworld-85e3537138df77e710fece9e64440b8cdead00bc
       - name: Full check
         run: make ci
