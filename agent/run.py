@@ -1,6 +1,11 @@
 """CLI: run one agent variant on one task and append the run record.
 
     uv run python -m agent.run --variant B --task MAT-E01 --model openai:<model-id> --seed 1
+    uv run python -m agent.run --variant C --task MAT-E01 --model openai:<model-id> --seed 1
+
+Variant C also simulates conditions it designs inside the task's published ranges,
+through PLCWorld (PLCWORLD_DIR). On a task with no usable ranges it still runs, and
+every simulate call gets "not available" (recorded as simulation_available=False).
 
 The model is required and has no default. API keys come from the environment
 (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY via a git-ignored .env); they are never
@@ -85,6 +90,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"{record.run_id} {record.variant} {record.task_id} status={record.status} "
         f"turns={record.turns} repairs={record.repairs} tokens={record.total_tokens} "
         f"cost_usd={record.cost_usd}"
+        + (
+            f" simulate={record.simulate_calls} rejected={record.simulate_rejected} "
+            f"unavailable={record.simulate_unavailable} "
+            f"tested_conditions_match={record.tested_conditions_match}"
+            if record.variant == "C"
+            else ""
+        )
     )
     return 0 if record.status == "ok" else 1
 

@@ -1,0 +1,461 @@
+"""Offline tests for variant C (the simulate tool), plus one PLCWorld integration test.
+
+No API keys and no real model calls (pydantic-ai FunctionModel). Offline, the fake
+PLCWorld folder gets a fake evaluator manifest and official scenarios for MAT-E01,
+so sim/guard.py runs for real; only sim.run is replaced by a fake simulator that
+returns a grader-side RunResult full of things the agent must never see.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import CANARY
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    SystemPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+from pydantic_ai.models.function import AgentInfo, FunctionModel
+from test_agent import FIXTURES, GOOD, PLCWORLD, FakeChecker, needs_plcworld
+
+import sim
+from agent.config import AgentCaps
+from agent.core import (
+    CHECK_TOOL,
+    SIM_CAP_NOTE,
+    SIM_UNAVAILABLE_MSG,
+    SIMULATE_TOOL,
+    run_agent,
+    simulate_description,
+    tool_descriptions,
+)
+from agent.prompt import assemble
+from agent.public_inputs import load_public_task
+from sim.ranges import RANGES, UNRESOLVED
+
+GRIP = "parameters/parent_parameters/grip_seconds"
+START = "parameters/start_scan"
+IN_RANGE = {GRIP: 0.15, START: 5}
+OUT_OF_RANGE = {GRIP: 0.5, START: 5}
+UNRESOLVED_TASK = "MAT-E02"
+
+# Things that sit in official scenarios or grader-side results only.
+SECRET_ID = "official_case_SECRET_ID"
+SECRET_FIXED = "SECRET_FIXED_PARENT_PATH"
+SECRET_RULE = "oracle_SECRET_rule_name"
+SECRET_TRACE = "TRACEHASH_SECRET_0123"
+SECRET_WORDS = (SECRET_ID, SECRET_FIXED, SECRET_RULE, SECRET_TRACE, "scenario_index", CANARY)
+
+CAPS = AgentCaps(
+    max_model_requests=8,
+    max_repairs=2,
+    max_output_tokens=1000,
+    max_total_tokens=None,
+    max_simulate_calls=3,
+)
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _official(index: int, grip: float, start: int) -> dict[str, Any]:
+    return {
+        "id": f"{SECRET_ID}_{index}",
+        "schema_version": "scenario/0.2",
+        "initial": {},
+        "faults": [],
+        "parameters": {
+            "parent_path": SECRET_FIXED,
+            "buffer_max": 700.0,
+            "parent_parameters": {"grip_seconds": grip},
+            "start_scan": start,
+        },
+        "stimulus": [
+            {"scan": 0, "set": {"D10": 1}},
+            {"scan": start, "set": {"X10": 1}},
+            {"scan": start + 1, "set": {"X10": 0}},
+        ],
+    }
+
+
+def _add_public_task(root: Path, task_id: str) -> None:
+    """Add a public prompt for task_id to the fake inputs and re-seal them."""
+    inputs = root / "inputs"
+    rel = f"tasks/material/easy/{task_id}/st-generation.user.md"
+    text = f"# {task_id} public prompt\n"
+    (inputs / rel).parent.mkdir(parents=True, exist_ok=True)
+    (inputs / rel).write_text(text)
+    manifest = json.loads((inputs / "manifest.json").read_text())
+    manifest["tasks"][task_id] = {"input": rel, "input_sha256": _sha(text.encode())}
+    data = json.dumps(manifest).encode()
+    (inputs / "manifest.json").write_bytes(data)
+    seal = json.loads((inputs / "input-seal.json").read_text())
+    seal["manifest.json"] = _sha(data)
+    (inputs / "input-seal.json").write_text(json.dumps(seal))
+
+
+@pytest.fixture
+def plcworld_c(fake_plcworld: Path) -> Path:
+    """fake_plcworld plus a fake evaluator for MAT-E01 and a public prompt for MAT-E02."""
+    ev = fake_plcworld / "evaluator"
+    officials = [_official(0, 0.10, 3), _official(1, 0.20, 7)]
+    rows = [{"id": "MAT-E01", "backend": "priority", "conditions": len(officials)}]
+    (ev / "manifest.json").write_text(json.dumps({"tasks": rows}))
+    path = ev / "priority" / "runtime" / "engine" / "tasks" / "MAT-E01" / "scenarios.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(officials))
+    _add_public_task(fake_plcworld, UNRESOLVED_TASK)
+    return fake_plcworld
+
+
+class FakeSimulator:
+    """Stands in for sim.run: records scenarios, returns a grader-side RunResult."""
+
+    def __init__(self, *, success: bool = True) -> None:
+        self.success = success
+        self.calls: list[tuple[str, dict[str, Any], str]] = []
+
+    def __call__(self, task_id: str, scenario: dict[str, Any], program: str) -> sim.RunResult:
+        self.calls.append((task_id, scenario, program))
+        return sim.RunResult(
+            task_id=task_id,
+            condition_kind="custom",
+            scenario_sha256="s" * 64,
+            status="ok",
+            task_success=self.success,
+            safety_violation=False,
+            failure_reason=None if self.success else SECRET_RULE,
+            failed_rules=[] if self.success else [SECRET_RULE],
+            duration_s=0.1,
+            attempts=1,
+            program_sha256=_sha(program.encode()),
+            trace_sha256=SECRET_TRACE,
+            raw={"scenario_index": 1, "oracle": SECRET_RULE, "trace_sha256": SECRET_TRACE},
+        )
+
+
+def _visible_text(messages: list[ModelMessage]) -> str:
+    chunks: list[str] = []
+    for m in messages:
+        if isinstance(m, ModelRequest):
+            for p in m.parts:
+                if isinstance(p, SystemPromptPart | UserPromptPart | ToolReturnPart):
+                    chunks.append(str(p.content))
+    return "\n".join(chunks)
+
+
+def _sim_returns(messages: list[ModelMessage]) -> list[Any]:
+    return [
+        p.content
+        for m in messages
+        if isinstance(m, ModelRequest)
+        for p in m.parts
+        if isinstance(p, ToolReturnPart) and p.tool_name == SIMULATE_TOOL
+    ]
+
+
+def _simulate(values: dict[str, Any], code: str = GOOD) -> ModelResponse:
+    return ModelResponse(parts=[ToolCallPart(SIMULATE_TOOL, {"code": code, "values": values})])
+
+
+def _final(info: AgentInfo, tested: list[str], program: str = GOOD) -> ModelResponse:
+    args = {"program": program, "assumptions": [], "known_limits": [], "tested_conditions": tested}
+    return ModelResponse(parts=[ToolCallPart(info.output_tools[0].name, args)])
+
+
+def _script(steps: list[dict[str, Any]], tested: list[str] | None = None) -> FunctionModel:
+    """Call simulate with each values dict in turn, then submit a final answer."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        done = len(_sim_returns(messages))
+        if done < len(steps):
+            return _simulate(steps[done])
+        return _final(info, tested if tested is not None else [])
+
+    return FunctionModel(model_fn, model_name="fake-c")
+
+
+def _run_c(
+    root: Path, model: FunctionModel, *, task: str = "MAT-E01", caps: AgentCaps = CAPS, **kw: Any
+) -> tuple[Any, list[ModelMessage]]:
+    return run_agent(
+        "C", task, model, seed=1, caps=caps, plcworld_dir=root, checker=FakeChecker(), **kw
+    )
+
+
+# --- simulate ------------------------------------------------------------------
+
+
+def test_in_range_condition_gets_filtered_result(plcworld_c: Path) -> None:
+    simulator = FakeSimulator()
+    record, messages = _run_c(
+        plcworld_c, _script([IN_RANGE], [json.dumps(IN_RANGE)]), simulator=simulator
+    )
+    assert record.status == "ok" and record.variant == "C"
+    ((task_id, scenario, program),) = simulator.calls
+    assert task_id == "MAT-E01" and program == GOOD
+    assert scenario["id"] == "agent_condition"
+    assert scenario["parameters"]["parent_parameters"]["grip_seconds"] == 0.15
+    assert scenario["stimulus"][1] == {"scan": 5, "set": {"X10": 1}}  # derived
+    (shown,) = _sim_returns(messages)
+    assert shown == {
+        "status": "ran",
+        "task_success": True,
+        "safety_violation": False,
+        "outcome": "passed",
+        "problems": [],
+    }
+    assert record.simulation_available is True
+    assert record.simulate_calls == 1 and record.simulate_rejected == 0
+    assert record.simulate_unavailable == 0 and record.simulate_refused == 0
+    (call,) = record.simulate_log
+    assert call.outcome == "ran" and call.counted and call.agent_outcome == "passed"
+    assert call.values == IN_RANGE
+    assert record.tested_conditions_match is True
+
+
+def test_result_never_shows_grader_side_fields(plcworld_c: Path) -> None:
+    simulator = FakeSimulator(success=False)
+    record, messages = _run_c(plcworld_c, _script([IN_RANGE]), simulator=simulator)
+    (shown,) = _sim_returns(messages)
+    assert shown["outcome"] == "failed" and shown["problems"] == ["task_requirement_not_met"]
+    text = _visible_text(messages)
+    for word in SECRET_WORDS:
+        assert word not in text, word
+    for field in ("official_index", "trace_sha256", "failed_rules", "raw", "scenario_sha256"):
+        assert field not in shown
+    # The run record (grader side) holds no grader output either.
+    dumped = record.model_dump_json()
+    for word in (SECRET_RULE, SECRET_TRACE, SECRET_ID, SECRET_FIXED):
+        assert word not in dumped
+
+
+def test_out_of_range_is_rejected_and_counts(plcworld_c: Path) -> None:
+    simulator = FakeSimulator()
+    record, messages = _run_c(plcworld_c, _script([OUT_OF_RANGE, IN_RANGE]), simulator=simulator)
+    rejected, ran = _sim_returns(messages)
+    assert rejected["status"] == "rejected" and GRIP in rejected["message"]
+    assert set(rejected) == {"status", "message"}
+    assert ran["status"] == "ran" and len(simulator.calls) == 1
+    assert record.simulate_calls == 2 and record.simulate_rejected == 1
+    assert record.simulate_log[0].counted and record.simulate_log[0].outcome == "rejected"
+    for word in SECRET_WORDS:
+        assert word not in _visible_text(messages)
+
+
+def test_missing_or_unknown_fields_are_rejected(plcworld_c: Path) -> None:
+    record, messages = _run_c(
+        plcworld_c, _script([{GRIP: 0.15}, {**IN_RANGE, "id": 0}]), simulator=FakeSimulator()
+    )
+    first, second = _sim_returns(messages)
+    assert first["status"] == "rejected" and "Missing" in first["message"]
+    assert second["status"] == "rejected" and "Cannot set" in second["message"]
+    assert record.simulate_calls == 2 and record.simulate_rejected == 2
+
+
+def test_unresolved_task_gets_neutral_message_and_does_not_count(plcworld_c: Path) -> None:
+    assert UNRESOLVED_TASK in UNRESOLVED and UNRESOLVED_TASK in RANGES
+    simulator = FakeSimulator()
+    caps = AgentCaps(8, 2, 1000, None, max_simulate_calls=1)
+    record, messages = _run_c(
+        plcworld_c,
+        _script([{"anything": 1}, {"anything": 2}]),
+        task=UNRESOLVED_TASK,
+        caps=caps,
+        simulator=simulator,
+    )
+    assert record.status == "ok" and simulator.calls == []
+    returns = _sim_returns(messages)
+    assert returns == [{"status": "unavailable", "message": SIM_UNAVAILABLE_MSG}] * 2
+    assert record.simulation_available is False
+    assert record.simulate_calls == 0 and record.simulate_unavailable == 2
+    assert not any(c.counted for c in record.simulate_log)
+
+
+def test_guard_setup_error_is_neutral_and_not_counted(fake_plcworld: Path) -> None:
+    """MAT-E01 has ranges, but no official scenarios to read: GuardSetupError."""
+    simulator = FakeSimulator()
+    record, messages = _run_c(fake_plcworld, _script([IN_RANGE]), simulator=simulator)
+    (shown,) = _sim_returns(messages)
+    assert shown == {"status": "unavailable", "message": SIM_UNAVAILABLE_MSG}
+    assert simulator.calls == [] and record.simulate_calls == 0
+    (call,) = record.simulate_log
+    assert call.outcome == "unavailable" and not call.counted
+    assert call.reason is not None and "GuardSetupError" in call.reason  # recorded only
+    assert "GuardSetupError" not in _visible_text(messages)
+    assert "official scenarios" not in _visible_text(messages)
+
+
+def test_simulate_cap_refuses_further_calls(plcworld_c: Path) -> None:
+    simulator = FakeSimulator()
+    caps = AgentCaps(8, 2, 1000, None, max_simulate_calls=2)
+    record, messages = _run_c(
+        plcworld_c, _script([OUT_OF_RANGE, IN_RANGE, IN_RANGE]), caps=caps, simulator=simulator
+    )
+    returns = _sim_returns(messages)
+    assert returns[2] == {"status": "refused", "message": SIM_CAP_NOTE}
+    assert len(simulator.calls) == 1
+    assert record.simulate_calls == 2 and record.simulate_refused == 1
+
+
+def test_request_cap_stops_c(plcworld_c: Path) -> None:
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        return _simulate(IN_RANGE)
+
+    caps = AgentCaps(3, 2, 1000, None, max_simulate_calls=10)
+    record, _ = _run_c(plcworld_c, FunctionModel(model_fn), caps=caps, simulator=FakeSimulator())
+    assert record.status == "cap_exceeded" and record.turns == 3
+    assert record.simulate_calls <= 3
+    assert record.final is not None and record.final_from_last_check
+    assert record.tested_conditions_match is None  # the agent wrote no answer
+
+
+def test_c_shares_caps_with_b() -> None:
+    from agent.core import effective_caps
+
+    assert effective_caps("C", CAPS) == effective_caps("B", CAPS) == CAPS
+
+
+def test_tested_conditions_cross_check(plcworld_c: Path) -> None:
+    other = {GRIP: 0.12, START: 9}
+    tested = [
+        json.dumps({START: 5, GRIP: 0.15}),  # simulated (key order does not matter)
+        json.dumps(other),  # never simulated
+        json.dumps(OUT_OF_RANGE),  # rejected, so not tested
+        "grip 0.15 s, start at scan 5",  # not JSON
+    ]
+    record, _ = _run_c(
+        plcworld_c, _script([IN_RANGE, OUT_OF_RANGE], tested), simulator=FakeSimulator()
+    )
+    assert record.tested_conditions_unparsed == [tested[3]]
+    assert record.tested_conditions_not_simulated == [tested[1], tested[2]]
+    assert record.simulated_not_listed == 0
+    assert record.tested_conditions_match is False
+
+
+def test_simulated_but_not_listed(plcworld_c: Path) -> None:
+    record, _ = _run_c(plcworld_c, _script([IN_RANGE], []), simulator=FakeSimulator())
+    assert record.simulated_not_listed == 1 and record.tested_conditions_match is False
+
+
+def test_c_has_final_check(plcworld_c: Path) -> None:
+    checker = FakeChecker()
+    record, _ = run_agent(
+        "C",
+        "MAT-E01",
+        _script([]),
+        seed=1,
+        caps=CAPS,
+        plcworld_dir=plcworld_c,
+        checker=checker,
+        simulator=FakeSimulator(),
+    )
+    assert record.final_check_calls == 1 and record.final_check_passed is True
+    assert checker.calls == [GOOD]
+
+
+# --- prompt and tool description -------------------------------------------------
+
+
+def test_tool_description_lists_settable_fields_only(plcworld_c: Path) -> None:
+    text = simulate_description("MAT-E01")
+    assert GRIP in text and START in text
+    for word in ("stimulus", "parent_path", "buffer_max", "0.1", "0.2", SECRET_ID):
+        assert word not in text, word
+    assert "not available" in simulate_description(UNRESOLVED_TASK)
+    assert "not available" in simulate_description("NO-SUCH-TASK")
+
+
+def test_c_sees_both_tools_and_prompt_v3(plcworld_c: Path) -> None:
+    seen: list[AgentInfo] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info)
+        return _final(info, [])
+
+    record, messages = _run_c(plcworld_c, FunctionModel(model_fn), simulator=FakeSimulator())
+    names = {t.name for t in seen[0].function_tools}
+    assert names == {CHECK_TOOL, SIMULATE_TOOL}
+    sim_tool = next(t for t in seen[0].function_tools if t.name == SIMULATE_TOOL)
+    assert sim_tool.description == simulate_description("MAT-E01")
+    assert record.prompt_version == "v3"
+    text = _visible_text(messages)
+    assert "Simulation tool" in text and "at most 3 times" in text
+    assert "tested_conditions: leave this as an empty list" not in text
+    for word in SECRET_WORDS:
+        assert word not in text
+
+
+def test_a_and_b_prompt_content_unchanged_from_v2(plcworld_c: Path) -> None:
+    task = load_public_task("MAT-E01", plcworld_c)
+    schema: dict[str, Any] = {}
+    for variant in ("A", "B"):
+        tools = tool_descriptions(variant, "MAT-E01")
+        v2 = assemble(task, variant, CAPS, schema, tools, version="v2")
+        v3 = assemble(task, variant, CAPS, schema, tools, version="v3")
+        assert v2.system == v3.system and v2.user == v3.user
+        assert SIMULATE_TOOL not in tools
+
+
+def test_prompt_hash_differs_for_c(plcworld_c: Path) -> None:
+    model = _script([])
+    c, _ = _run_c(plcworld_c, model, simulator=FakeSimulator())
+    b, _ = run_agent(
+        "B", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=plcworld_c, checker=FakeChecker()
+    )
+    assert c.prompt_hash != b.prompt_hash and b.prompt_version == "v3"
+
+
+def test_b_unchanged_has_no_simulate(plcworld_c: Path) -> None:
+    seen: list[AgentInfo] = []
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        seen.append(info)
+        return _final(info, [])
+
+    record, _ = run_agent(
+        "B",
+        "MAT-E01",
+        FunctionModel(model_fn),
+        seed=1,
+        caps=CAPS,
+        plcworld_dir=plcworld_c,
+        checker=FakeChecker(),
+    )
+    assert {t.name for t in seen[0].function_tools} == {CHECK_TOOL}
+    assert record.simulation_available is None and record.simulate_log == []
+    assert record.simulate_calls == 0 and record.tested_conditions_match is None
+
+
+# --- integration -------------------------------------------------------------------
+
+
+@pytest.mark.integration
+@needs_plcworld
+def test_real_variant_c_simulates_mat_e01() -> None:
+    assert PLCWORLD is not None
+    program = (FIXTURES / "mat_e01_program.st").read_text()
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not _sim_returns(messages):
+            return _simulate(IN_RANGE, program)
+        return _final(info, [json.dumps(IN_RANGE)], program)
+
+    record, messages = run_agent(
+        "C", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS, plcworld_dir=PLCWORLD
+    )
+    (shown,) = _sim_returns(messages)
+    assert shown["status"] == "ran" and shown["outcome"] == "passed", shown
+    assert set(shown) <= {"status", "task_success", "safety_violation", "outcome", "problems"}
+    assert record.status == "ok" and record.simulate_calls == 1
+    assert record.final_check_passed is True and record.tested_conditions_match is True
