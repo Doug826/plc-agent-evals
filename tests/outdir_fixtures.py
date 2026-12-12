@@ -25,6 +25,7 @@ def fake_run(
     seed: int | None,
     *,
     status: Any = "ok",
+    model: str = "p:m",
     cost: str | None = "0.10",
     duration: float = 10.0,
     has_final: bool = True,
@@ -41,7 +42,7 @@ def fake_run(
         plcworld_inputs_version="x",
         variant=variant,  # type: ignore[arg-type]
         task_id=task,
-        model="p:m",
+        model=model,
         model_ids=[],
         prompt_version="v1",
         prompt_hash="h" * 64,

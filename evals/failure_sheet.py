@@ -3,8 +3,10 @@
     uv run python -m evals.failure_sheet cvb-20/seed-1 cvb-20/seed-2 --out failures.csv
 
 A failed condition is one the grader scored U false, or with a safety violation.
-A run with no final program has no condition rows, so it gets one row with an empty
-condition id. The `label` and `notes` columns are left empty for Doug.
+Records are chosen as in evals.paired_table (retries are superseded). A run with no final
+program, or with a program but no graded conditions, gets one row with an empty condition
+id. Infrastructure failures (model_error, check_unavailable) get no row and ungraded runs
+are skipped; both counts are printed. The `label` and `notes` columns are left empty.
 """
 
 from __future__ import annotations
@@ -17,6 +19,7 @@ from pathlib import Path
 
 from agent.models import RunRecord
 from agent.pilot import read_grades, read_runs
+from evals.paired_table import is_infra, select_records
 
 COLUMNS = [
     "task", "tier", "family", "variant", "model", "seed", "run_id", "condition",
@@ -42,48 +45,60 @@ def simulate_history(record: RunRecord) -> str:
     )
 
 
-def rows_for(out_dirs: Sequence[Path]) -> list[dict[str, str]]:
-    rows: list[dict[str, str]] = []
+def rows_for(out_dirs: Sequence[Path]) -> tuple[list[dict[str, str]], int, int]:
+    """(rows, infra-failed runs left out, ungraded runs skipped)."""
+    runs: list[RunRecord] = []
+    grades = {}
     for d in out_dirs:
-        grades = {g.run_id: g for g in read_grades(d / "grades.jsonl")}
-        for r in read_runs(d / "runs.jsonl"):
-            grade = grades.get(r.run_id)
-            if grade is None:
+        runs.extend(read_runs(d / "runs.jsonl"))
+        grades.update({g.run_id: g for g in read_grades(d / "grades.jsonl")})
+    rows: list[dict[str, str]] = []
+    infra = ungraded = 0
+    for r in select_records(runs):
+        if is_infra(r):
+            infra += 1
+            continue
+        grade = grades.get(r.run_id)
+        if grade is None:
+            ungraded += 1
+            continue
+        tier, family = task_parts(r.task_id)
+        base = {
+            "task": r.task_id,
+            "tier": tier,
+            "family": family,
+            "variant": r.variant,
+            "model": r.model,
+            "seed": "" if r.seed is None else str(r.seed),
+            "run_id": r.run_id,
+            "check_errors": str(check_errors(r)),
+            "simulate_calls": str(len(r.simulate_log)) if r.variant == "C" else "",
+            "simulate_history": simulate_history(r) if r.variant == "C" else "",
+            "final_program_sha256": r.final_program_sha256 or "",
+            "label": "",
+            "notes": "",
+        }
+        if r.final is None:
+            reason = f"no final program ({r.status})"
+        elif not grade.conditions:
+            reason = "no conditions graded"
+        else:
+            reason = ""
+        if reason:
+            rows.append({**base, "condition": "", "failure_reason": reason, "safety": ""})
+            continue
+        for c in grade.conditions:
+            if c.status != "ok" or not (c.U is False or c.V is True):
                 continue
-            tier, family = task_parts(r.task_id)
-            base = {
-                "task": r.task_id,
-                "tier": tier,
-                "family": family,
-                "variant": r.variant,
-                "model": r.model,
-                "seed": "" if r.seed is None else str(r.seed),
-                "run_id": r.run_id,
-                "check_errors": str(check_errors(r)),
-                "simulate_calls": str(len(r.simulate_log)) if r.variant == "C" else "",
-                "simulate_history": simulate_history(r) if r.variant == "C" else "",
-                "final_program_sha256": r.final_program_sha256 or "",
-                "label": "",
-                "notes": "",
-            }
-            if r.final is None or not grade.conditions:
-                rows.append(
-                    {**base, "condition": "", "failure_reason": f"no final program ({r.status})",
-                     "safety": ""}
-                )  # fmt: skip
-                continue
-            for c in grade.conditions:
-                if c.status != "ok" or not (c.U is False or c.V is True):
-                    continue
-                rows.append(
-                    {
-                        **base,
-                        "condition": str(c.official_index),
-                        "failure_reason": c.failure_reason or "",
-                        "safety": "true" if c.V else "false",
-                    }
-                )
-    return rows
+            rows.append(
+                {
+                    **base,
+                    "condition": str(c.official_index),
+                    "failure_reason": c.failure_reason or "",
+                    "safety": "" if c.V is None else ("true" if c.V else "false"),
+                }
+            )
+    return rows, infra, ungraded
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -95,12 +110,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not (d / "runs.jsonl").is_file() or not (d / "grades.jsonl").is_file():
             print(f"{d}: runs.jsonl and grades.jsonl are both needed.", file=sys.stderr)
             return 1
-    rows = rows_for(args.out_dirs)
+    rows, infra, ungraded = rows_for(args.out_dirs)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=COLUMNS)
         writer.writeheader()
         writer.writerows(rows)
+    print(f"{infra} infrastructure-failed runs left out; {ungraded} ungraded runs skipped.")
     print(f"Wrote {len(rows)} rows to {args.out}")
     return 0
 
