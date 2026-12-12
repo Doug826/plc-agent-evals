@@ -168,3 +168,8 @@ def test_logfire_off_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.delenv("LOGFIRE_TOKEN", raising=False)
     assert configure_logfire() is False
+
+
+def test_cli_accepts_variant_c() -> None:
+    args = cli.parse_args(["--variant", "C", "--task", DEV_TASK, "--model", "m", "--seed", "1"])
+    assert args.variant == "C"

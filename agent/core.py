@@ -1,4 +1,4 @@
-"""Variants A and B of the agent, built on pydantic-ai.
+"""Variants A, B and C of the agent, built on pydantic-ai.
 
 A: one model request, no function tools, no check; returns a FinalAnswer.
 B: the same prompt plus a check_program(code) tool backed by sim.check (PLCWorld's
@@ -7,10 +7,15 @@ B: the same prompt plus a check_program(code) tool backed by sim.check (PLCWorld
    output validator shared by every variant in FINAL_CHECK_VARIANTS, so C gets it
    too). A failing final answer gets its errors back as a repair turn while the
    caps allow; otherwise the failing program is kept and recorded as such.
+C: everything B has, plus a simulate(code, values) tool that runs the program on a
+   condition the agent designs inside the task's published ranges (sim/ranges.py),
+   through sim/guard.py exactly as its docstring says. Same caps object as B, plus
+   max_simulate_calls (a call the guard rejects counts; "not available" does not).
 
-The agent only ever sees the public prompt and, in B, the gate's compile/contract
-errors (kind, line, name, message). It never sees conditions, scenario files,
-evaluator code or grader output.
+The agent only ever sees the public prompt, in B and C the gate's compile/contract
+errors (kind, line, name, message), and in C guard.filter_for_agent's view of runs
+of its own conditions, or a guard rejection message. It never sees official
+conditions or their indices, scenario files, evaluator code or grader output.
 """
 
 from __future__ import annotations
@@ -18,11 +23,12 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import threading
 import time
 import uuid
 import warnings
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +39,7 @@ from pydantic_ai import (
     ModelRetry,
     ModelSettings,
     RunContext,
+    Tool,
     UnexpectedModelBehavior,
     UsageLimitExceeded,
     UsageLimits,
@@ -44,21 +51,43 @@ from pydantic_ai.models import Model
 import sim
 from agent.config import DEFAULT_CAPS, AgentCaps, ModelPrice, TokenUsage, Variant, cost_usd
 from agent.effort import Effort, map_effort
-from agent.models import CheckCall, FinalAnswer, RunRecord, RunStatus
+from agent.models import (
+    CheckCall,
+    FinalAnswer,
+    FinalAnswerC,
+    RunRecord,
+    RunStatus,
+    SimulateCall,
+    SimulateOutcome,
+)
 from agent.prompt import AssembledPrompt, assemble
 from agent.public_inputs import load_public_task
 from agent.repo import dataset_version, git_commit, git_dirty
+from sim import guard
+from sim.ranges import RANGES, UNRESOLVED
 
 Checker = Callable[[str, str], sim.CheckResult]  # (task_id, program) -> result
+# (task_id, scenario, program) -> grader-side result; only ever passed to filter_for_agent.
+Simulator = Callable[[str, dict[str, Any], str], sim.RunResult]
 
 CHECK_TOOL = "check_program"
+SIMULATE_TOOL = "simulate"
+SIM_UNAVAILABLE_MSG = "Simulation is not available for this task."
+SIM_BAD_VALUE_MSG = (
+    "Rejected: every value must be a number (true or false for on/off fields) inside the "
+    "range the task states."
+)
+SIM_INFRA_MSG = "The simulator could not run this condition. Try again."
+SIM_CAP_NOTE = "Simulate limit reached: this condition was not run."
 REFUSED_NOTE = "Repair limit reached: this program was not checked. Return your final answer now."
 FINAL_CHECK_NOTE = (
     "Your submitted final answer failed the check: its program has the errors listed. "
     "Fix them and submit the corrected final answer."
 )
-# Variants whose final answer goes through the gate (C joins this when it exists).
-FINAL_CHECK_VARIANTS: frozenset[Variant] = frozenset({"B"})
+# Variants whose final answer goes through the gate.
+FINAL_CHECK_VARIANTS: frozenset[Variant] = frozenset({"B", "C"})
+# Variants with the check_program tool.
+CHECK_TOOL_VARIANTS: frozenset[Variant] = frozenset({"B", "C"})
 
 
 def sha256_text(text: str) -> str:
@@ -67,6 +96,18 @@ def sha256_text(text: str) -> str:
 
 def default_checker(task_id: str, program: str) -> sim.CheckResult:
     return sim.check(task_id, program)
+
+
+def default_simulator(config: sim.SimConfig) -> Simulator:
+    def run(task_id: str, scenario: dict[str, Any], program: str) -> sim.RunResult:
+        return sim.run(task_id, scenario, program, config=config)
+
+    return run
+
+
+def simulation_available(task_id: str) -> bool:
+    """False for tasks with no ranges, or with fields Doug has not decided (UNRESOLVED)."""
+    return task_id in RANGES and task_id not in UNRESOLVED
 
 
 @dataclass
@@ -82,6 +123,13 @@ class Deps:
     final_check_calls: int = 0
     final_check_failures: int = 0
     final_repair_turns: int = 0
+    simulator: Simulator | None = None  # C only
+    sim_config: sim.SimConfig | None = None
+    simulations: list[SimulateCall] = field(default_factory=list)
+    simulate_used: int = 0  # counted against caps.max_simulate_calls
+    # Pydantic AI may run several tool calls from one response at once; simulate calls
+    # are run one at a time so the cap check and the count cannot race.
+    sim_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def check_program(ctx: RunContext[Deps], code: str) -> dict[str, Any]:
@@ -118,6 +166,96 @@ def check_program(ctx: RunContext[Deps], code: str) -> dict[str, Any]:
     return {"ok": result.ok, "errors": errors}
 
 
+def simulate(ctx: RunContext[Deps], code: str, values: dict[str, Any]) -> dict[str, Any]:
+    """Run `code` on the condition given by `values` (C only).
+
+    Exactly the flow of sim/guard.py: build_condition, check_condition, sim.run,
+    filter_for_agent. The agent gets filter_for_agent's dict, a guard rejection
+    message, or a neutral "not available" / cap note; never a RunResult.
+    Calls are serialised (see Deps.sim_lock).
+    """
+    with ctx.deps.sim_lock:
+        return _simulate(ctx.deps, code, values)
+
+
+def _simulate(deps: Deps, code: str, values: dict[str, Any]) -> dict[str, Any]:
+    program_sha = sha256_text(code)
+    deps.last_program = code
+
+    def record(outcome: SimulateOutcome, counted: bool, **extra: Any) -> None:
+        deps.simulations.append(
+            SimulateCall(
+                program_sha256=program_sha,
+                values=dict(values),
+                outcome=outcome,
+                counted=counted,
+                **extra,
+            )
+        )
+
+    def unavailable(reason: str) -> dict[str, Any]:
+        record("unavailable", False, reason=reason[:500])
+        return {"status": "unavailable", "message": SIM_UNAVAILABLE_MSG}
+
+    if not simulation_available(deps.task_id) or deps.simulator is None:
+        return unavailable("no ranges" if deps.task_id not in RANGES else "unresolved ranges")
+    if deps.simulate_used >= deps.caps.max_simulate_calls:
+        record("refused", False)
+        return {"status": "refused", "message": SIM_CAP_NOTE}
+    try:
+        scenario = guard.build_condition(deps.task_id, values, config=deps.sim_config)
+        guard.check_condition(deps.task_id, scenario, config=deps.sim_config)
+    except guard.ConditionRejected as exc:
+        deps.simulate_used += 1
+        message = str(exc)
+        record("rejected", True, reason=message)
+        return {"status": "rejected", "message": message}
+    except guard.GuardSetupError as exc:
+        return unavailable(f"{type(exc).__name__}: {exc}")
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        # A value of the wrong type (e.g. "5" for a number) can fail inside a derive
+        # hook before the range check. Counted like any rejection; the internal error
+        # text is recorded, never shown.
+        deps.simulate_used += 1
+        record("rejected", True, reason=f"{SIM_BAD_VALUE_MSG} | {type(exc).__name__}: {exc}"[:500])
+        return {"status": "rejected", "message": SIM_BAD_VALUE_MSG}
+    try:
+        result = deps.simulator(deps.task_id, scenario, code)
+    except Exception as exc:  # infrastructure fault: not the program's, not counted
+        record(
+            "could_not_run", False, reason=f"simulator_exception: {type(exc).__name__}: {exc}"[:500]
+        )
+        return {"status": "could_not_run", "message": SIM_INFRA_MSG}
+    shown = guard.filter_for_agent(result)
+    if shown.get("status") != "ran":
+        # Infrastructure error: shown as could_not_run, recorded, not counted against C.
+        record("could_not_run", False, reason=(result.infra_reason or "unknown")[:500])
+        return shown
+    deps.simulate_used += 1
+    record("ran", True, agent_outcome=shown.get("outcome"))
+    return shown
+
+
+def simulate_description(task_id: str) -> str:
+    """The simulate tool's description for one task: settable field names only."""
+    if simulation_available(task_id):
+        fields = ", ".join(RANGES[task_id].settable())
+    else:
+        fields = "none (simulation is not available for this task)"
+    return (
+        "Run a complete ST program in the plant simulator on a condition you design.\n"
+        "code: the complete program. values: an object with a value for every settable "
+        "field below, keyed by its path; each value must be inside the range the task "
+        "specification states. Every other part of the condition is filled in for you.\n"
+        'Returns {"status": "ran", "outcome": "passed" | "failed" | "program_error", '
+        '"task_success", "safety_violation", "problems": [...]} (plus "program_error" '
+        'text when the program could not run), or {"status": "rejected" | "unavailable" '
+        '| "could_not_run" | "refused", "message": ...}. A rejected condition still uses '
+        "one of your simulate calls; could_not_run does not.\n"
+        f"Settable fields for this task: {fields}"
+    )
+
+
 def final_check(ctx: RunContext[Deps], answer: FinalAnswer) -> FinalAnswer:
     """Output validator: run the gate on the submitted program before accepting it.
 
@@ -151,10 +289,19 @@ def final_check(ctx: RunContext[Deps], answer: FinalAnswer) -> FinalAnswer:
     return answer
 
 
-def tool_descriptions(variant: Variant) -> dict[str, str]:
-    if variant == "B":
-        return {CHECK_TOOL: inspect.getdoc(check_program) or ""}
-    return {}
+def tool_descriptions(variant: Variant, task_id: str | None = None) -> dict[str, str]:
+    tools: dict[str, str] = {}
+    if variant in CHECK_TOOL_VARIANTS:
+        tools[CHECK_TOOL] = inspect.getdoc(check_program) or ""
+    if variant == "C":
+        if task_id is None:
+            raise ValueError("variant C's tool descriptions depend on the task")
+        tools[SIMULATE_TOOL] = simulate_description(task_id)
+    return tools
+
+
+def output_type(variant: Variant) -> type[FinalAnswer]:
+    return FinalAnswerC if variant == "C" else FinalAnswer
 
 
 def effective_caps(variant: Variant, caps: AgentCaps) -> AgentCaps:
@@ -165,19 +312,29 @@ def effective_caps(variant: Variant, caps: AgentCaps) -> AgentCaps:
             max_repairs=0,
             max_output_tokens=caps.max_output_tokens,
             max_total_tokens=caps.max_total_tokens,
+            max_simulate_calls=caps.max_simulate_calls,
         )
     return caps
 
 
 def build_agent(
-    variant: Variant, prompt: AssembledPrompt, caps: AgentCaps = DEFAULT_CAPS
+    variant: Variant,
+    prompt: AssembledPrompt,
+    caps: AgentCaps = DEFAULT_CAPS,
+    task_id: str | None = None,
 ) -> Agent[Deps, FinalAnswer]:
     checked = variant in FINAL_CHECK_VARIANTS
-    agent = Agent(
-        output_type=FinalAnswer,
+    tools: list[Tool[Deps]] = []
+    if variant in CHECK_TOOL_VARIANTS:
+        tools.append(Tool(check_program, name=CHECK_TOOL))
+    if variant == "C":
+        descriptions = tool_descriptions(variant, task_id)
+        tools.append(Tool(simulate, name=SIMULATE_TOOL, description=descriptions[SIMULATE_TOOL]))
+    agent: Agent[Deps, FinalAnswer] = Agent(
+        output_type=output_type(variant),
         deps_type=Deps,
         system_prompt=prompt.system,
-        tools=[check_program] if variant == "B" else [],
+        tools=tools,
         # A must stay one request: no output retries. B may retry a bad answer once,
         # plus once per final-check repair turn (final_check enforces max_repairs).
         retries={"tools": 1, "output": 0 if not checked else 1 + caps.max_repairs},
@@ -217,7 +374,7 @@ def _usage(messages: Sequence[ModelMessage]) -> tuple[int, TokenUsage, int, list
         1
         for r in responses
         for p in r.parts
-        if isinstance(p, ToolCallPart) and p.tool_name == CHECK_TOOL
+        if isinstance(p, ToolCallPart) and p.tool_name in (CHECK_TOOL, SIMULATE_TOOL)
     )
     model_ids = sorted({r.model_name for r in responses if r.model_name})
     return len(responses), usage, tool_calls, model_ids
@@ -248,20 +405,39 @@ def run_agent(
     caps: AgentCaps = DEFAULT_CAPS,
     plcworld_dir: Path | None = None,
     checker: Checker | None = None,
+    simulator: Simulator | None = None,
     prices: dict[str, ModelPrice] | None = None,
 ) -> tuple[RunRecord, list[ModelMessage]]:
     """Run one variant on one task. Returns the run record and the message transcript.
 
     Does not check the dev/test split: callers (the CLI) do that first.
+    simulator (C only) replaces sim.run, for tests; the guard is always used.
     """
     caps = effective_caps(variant, caps)
-    plcworld_dir = plcworld_dir or sim.SimConfig.from_env().plcworld_dir
+    # Read the simulator settings only when they are needed, so a bad PLC_SIM_*
+    # setting cannot break an A or B run that was given its PLCWorld folder.
+    sim_config: sim.SimConfig | None = None
+    if variant == "C" or plcworld_dir is None:
+        env_config = sim.SimConfig.from_env()
+        sim_config = (
+            env_config if plcworld_dir is None else replace(env_config, plcworld_dir=plcworld_dir)
+        )
+        plcworld_dir = sim_config.plcworld_dir
     public = load_public_task(task_id, plcworld_dir)
+    answer_type = output_type(variant)
     prompt = assemble(
-        public, variant, caps, FinalAnswer.model_json_schema(), tool_descriptions(variant)
+        public,
+        variant,
+        caps,
+        answer_type.model_json_schema(),
+        tool_descriptions(variant, task_id),
     )
-    agent = build_agent(variant, prompt, caps)
+    agent = build_agent(variant, prompt, caps, task_id)
     deps = Deps(task_id=task_id, caps=caps, checker=checker or default_checker)
+    if variant == "C":
+        assert sim_config is not None
+        deps.sim_config = sim_config
+        deps.simulator = simulator or default_simulator(sim_config)
     effort_map = map_effort(model, effort)
     settings = model_settings(caps, seed, temperature, effort_map.settings)
     limits = UsageLimits(
@@ -300,6 +476,8 @@ def run_agent(
     label = model_label(model)
     final_sha = sha256_text(final.program) if final is not None else None
     checked = variant in FINAL_CHECK_VARIANTS
+    cross = _cross_check(final, from_last_check, deps.simulations) if variant == "C" else None
+    sims = deps.simulations
     record = RunRecord(
         run_id=uuid.uuid4().hex,
         created_utc=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -348,5 +526,68 @@ def run_agent(
         final_check_passed=(
             None if not checked or final_sha is None else final_sha in deps.passing_shas
         ),
+        # False also when the guard could not be set up during the run, so such runs
+        # are excluded with the tasks that have no ranges.
+        simulation_available=(
+            simulation_available(task_id) and not any(c.outcome == "unavailable" for c in sims)
+            if variant == "C"
+            else None
+        ),
+        simulate_calls=deps.simulate_used,
+        simulate_rejected=sum(c.outcome == "rejected" for c in sims),
+        simulate_unavailable=sum(c.outcome == "unavailable" for c in sims),
+        simulate_refused=sum(c.outcome == "refused" for c in sims),
+        simulate_infra_errors=sum(c.outcome == "could_not_run" for c in sims),
+        simulate_log=sims,
+        **(cross or {}),
     )
     return record, messages
+
+
+def _canonical(value: Any) -> str:
+    def norm(v: Any) -> Any:
+        if isinstance(v, float) and v.is_integer():
+            return int(v)
+        if isinstance(v, dict):
+            return {k: norm(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [norm(x) for x in v]
+        return v
+
+    return json.dumps(norm(value), sort_keys=True, separators=(",", ":"))
+
+
+def _cross_check(
+    final: FinalAnswer | None, from_last_check: bool, sims: Sequence[SimulateCall]
+) -> dict[str, Any]:
+    """Compare C's tested_conditions with the conditions the guard accepted and ran.
+
+    tested_conditions_match is None when the agent wrote no answer of its own.
+    """
+    accepted = {_canonical(c.values) for c in sims if c.outcome == "ran"}
+    listed: set[str] = set()
+    unparsed: list[str] = []
+    not_simulated: list[str] = []
+    entries = final.tested_conditions if final is not None and not from_last_check else []
+    for entry in entries:
+        try:
+            parsed = json.loads(entry)
+        except ValueError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            unparsed.append(entry[:500])
+            continue
+        key = _canonical(parsed)
+        listed.add(key)
+        if key not in accepted:
+            not_simulated.append(entry[:500])
+    not_listed = len(accepted - listed)
+    own_answer = final is not None and not from_last_check
+    return {
+        "tested_conditions_unparsed": unparsed,
+        "tested_conditions_not_simulated": not_simulated,
+        "simulated_not_listed": not_listed,
+        "tested_conditions_match": (
+            (not unparsed and not not_simulated and not_listed == 0) if own_answer else None
+        ),
+    }

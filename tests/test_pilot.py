@@ -516,3 +516,34 @@ def test_cost_usd_matches_token_usage() -> None:
 
     usage = TokenUsage(input_tokens=2_000_000, output_tokens=1_000_000)
     assert cost_usd("p:cheap", usage, True, PRICES) == Decimal("7")
+
+
+# --- variant C -------------------------------------------------------------------
+
+
+def test_default_variants_are_a_and_b(tmp_path: Path) -> None:
+    args = pilot.parse_args(["--out-dir", str(tmp_path)])
+    assert args.variants == ["A", "B"]
+
+
+def test_variant_c_allowed_and_unavailable_tasks_named(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["--models", "p:cheap", "--efforts", "low", "--variants", "C"]
+    argv += ["--tasks", "MAT-E01", "MAT-E02", "--out-dir", str(tmp_path), "--dry-run"]
+    code = pilot.main(argv, chars=_chars, prices=PRICES, caps=CAPS)
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "C has no simulation on" in out and "MAT-E02" in out.split("C has no simulation")[1]
+    assert "MAT-E01" not in out.split("C has no simulation on")[1].splitlines()[0]
+
+
+def test_c_summary_has_simulate_table() -> None:
+    record = fake_record(variant="C").model_copy(
+        update={"simulate_calls": 2, "simulate_rejected": 1, "simulation_available": True,
+                "tested_conditions_match": False}
+    )  # fmt: skip
+    (s,) = pilot.summarize([record], [], {"MAT-E01": 3})
+    assert s.mean_simulate_calls == 2 and s.mean_simulate_rejected == 1
+    assert s.runs_tested_conditions_mismatch == 1 and s.runs_simulation_unavailable == 0
+    assert "## Simulate (C)" in pilot.render_summary([s], CAPS)

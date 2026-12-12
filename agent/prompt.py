@@ -1,9 +1,14 @@
 """Prompt assembly from PUBLIC files only, versioned under agent/prompts/<version>/.
 
 system = PLCWorld's shared system instructions
-         + our answer-format note (prompts/<version>/output.md)
-         + for variant B, the check_program note (prompts/<version>/variant_b.md)
+         + our answer-format note (prompts/<version>/output.md; output_c.md for C,
+           which asks for tested_conditions instead of leaving it empty)
+         + for variants B and C, the check_program note (prompts/<version>/variant_b.md)
+         + for variant C, the simulate note (prompts/<version>/variant_c.md)
 user   = the task's PLCWorld user prompt, unchanged
+
+v3 carries the v2 texts of A and B over unchanged, so all three variants share one
+version; only C's texts are new.
 
 The prompt hash covers the version, variant, both messages, the output schema and
 the tool descriptions, so any change the model could see changes the hash.
@@ -21,7 +26,7 @@ from agent.config import AgentCaps, Variant
 from agent.public_inputs import PublicTask
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 
 @dataclass(frozen=True)
@@ -71,11 +76,19 @@ def assemble(
     tool_descriptions: dict[str, str],
     version: str = PROMPT_VERSION,
 ) -> AssembledPrompt:
-    parts = [task.system.strip(), _template(version, "output.md")]
-    if variant == "B":
+    output_note = "output_c.md" if variant == "C" else "output.md"
+    parts = [task.system.strip(), _template(version, output_note)]
+    if variant in ("B", "C"):
         parts.append(
             _template(version, "variant_b.md").format(
                 max_repairs=caps.max_repairs, max_model_requests=caps.max_model_requests
+            )
+        )
+    if variant == "C":
+        parts.append(
+            _template(version, "variant_c.md").format(
+                max_simulate_calls=caps.max_simulate_calls,
+                max_model_requests=caps.max_model_requests,
             )
         )
     system = "\n\n".join(parts) + "\n"
