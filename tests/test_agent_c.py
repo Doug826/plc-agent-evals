@@ -31,6 +31,7 @@ import sim
 from agent.config import AgentCaps
 from agent.core import (
     CHECK_TOOL,
+    SIM_BAD_VALUE_MSG,
     SIM_CAP_NOTE,
     SIM_UNAVAILABLE_MSG,
     SIMULATE_TOOL,
@@ -508,3 +509,35 @@ def test_real_variant_c_simulates_mat_e01() -> None:
     assert set(shown) <= {"status", "task_success", "safety_violation", "outcome", "problems"}
     assert record.status == "ok" and record.simulate_calls == 1
     assert record.final_check_passed is True and record.tested_conditions_match is True
+
+
+def test_wrong_type_value_is_a_counted_rejection_not_a_crash(plcworld_c: Path) -> None:
+    """A string where a number belongs used to raise inside the derive hook and end the run."""
+    simulator = FakeSimulator()
+    record, messages = _run_c(plcworld_c, _script([{**IN_RANGE, START: "5"}]), simulator=simulator)
+    (shown,) = _sim_returns(messages)
+    assert shown == {"status": "rejected", "message": SIM_BAD_VALUE_MSG}
+    assert record.status == "ok" and simulator.calls == []
+    assert record.simulate_calls == 1 and record.simulate_rejected == 1
+    (call,) = record.simulate_log
+    assert call.counted and call.reason is not None and "Error" in call.reason  # recorded only
+    assert "Error" not in _visible_text(messages)
+
+
+def test_parallel_simulate_calls_cannot_exceed_the_cap(plcworld_c: Path) -> None:
+    """Several simulate calls in one model response share the cap; none slips past it."""
+
+    def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
+        if not _sim_returns(messages):
+            call = {"code": GOOD, "values": IN_RANGE}
+            return ModelResponse(parts=[ToolCallPart(SIMULATE_TOOL, call) for _ in range(3)])
+        return _final(info, [])
+
+    simulator = FakeSimulator()
+    caps = AgentCaps(8, 2, 1000, None, max_simulate_calls=1)
+    record, messages = _run_c(
+        plcworld_c, FunctionModel(model_fn, model_name="fake-c"), caps=caps, simulator=simulator
+    )
+    statuses = sorted(r["status"] for r in _sim_returns(messages))
+    assert statuses == ["ran", "refused", "refused"]
+    assert len(simulator.calls) == 1 and record.simulate_calls == 1
