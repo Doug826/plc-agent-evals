@@ -82,7 +82,7 @@ def test_ungraded_pair_is_unpaired(tmp_path: Path) -> None:
         [(fake_run("B", "MAT-E01", 1), [P]), (fake_run("C", "MAT-E01", 1), None)],
     )
     text = paired_table.render([d], "B", "C")
-    assert "not graded for both: MAT-E01 seed 1" in text
+    assert "not graded for one or both: MAT-E01 seed 1" in text
     assert "paired runs: 0" in text
 
 

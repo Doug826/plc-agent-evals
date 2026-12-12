@@ -283,7 +283,7 @@ def paired_section(a: str, b: str, views: Sequence[RunView]) -> list[str]:
         f"{b} only: {k[3]} seed {k[4]}"
         for k in sorted(set(vb) - set(va), key=lambda k: (k[3], k[4]))
     ]
-    unpaired += [f"not graded for both: {k[3]} seed {k[4]}" for k in ungraded_pairs]
+    unpaired += [f"not graded for one or both: {k[3]} seed {k[4]}" for k in ungraded_pairs]
     lines += ["## Unpaired runs (left out of the paired counts)", ""]
     lines += [f"- {u}" for u in unpaired] if unpaired else ["- none"]
     lines.append("")

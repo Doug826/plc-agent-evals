@@ -77,10 +77,9 @@ def test_infra_ungraded_and_no_conditions(
     out = tmp_path / "f.csv"
     assert failure_sheet.main([str(d), "--out", str(out)]) == 0
     msg = capsys.readouterr().out
-    assert "2 infrastructure-failed runs left out; 1 ungraded runs skipped." in msg
+    # MAT-E04 has a program but nothing graded: skipped and counted, as in paired_table.
+    assert "2 infrastructure-failed runs left out; 2 ungraded runs skipped." in msg
     rows = list(csv.DictReader(out.open(encoding="utf-8", newline="")))
-    assert [r["task"] for r in rows] == ["MAT-E04", "MAT-E05", "MAT-E06"]
-    assert rows[0]["failure_reason"] == "no conditions graded"
-    assert rows[0]["condition"] == ""
-    assert rows[1]["safety"] == ""  # V unknown, not "false"
-    assert rows[2]["safety"] == "false"
+    assert [r["task"] for r in rows] == ["MAT-E05", "MAT-E06"]
+    assert rows[0]["safety"] == ""  # V unknown, not "false"
+    assert rows[1]["safety"] == "false"

@@ -59,7 +59,8 @@ def rows_for(out_dirs: Sequence[Path]) -> tuple[list[dict[str, str]], int, int]:
             infra += 1
             continue
         grade = grades.get(r.run_id)
-        if grade is None:
+        if grade is None or (r.final is not None and not grade.conditions):
+            # The grader produced nothing: not a program failure, so no row (as paired_table).
             ungraded += 1
             continue
         tier, family = task_parts(r.task_id)
@@ -80,11 +81,6 @@ def rows_for(out_dirs: Sequence[Path]) -> tuple[list[dict[str, str]], int, int]:
         }
         if r.final is None:
             reason = f"no final program ({r.status})"
-        elif not grade.conditions:
-            reason = "no conditions graded"
-        else:
-            reason = ""
-        if reason:
             rows.append({**base, "condition": "", "failure_reason": reason, "safety": ""})
             continue
         for c in grade.conditions:
