@@ -15,7 +15,7 @@ def test_failure_rows(tmp_path: Path) -> None:
         CheckCall(program_sha256="a", ran=True, is_repair=False, ok=False),
         CheckCall(program_sha256="a", ran=True, is_repair=True, ok=True),
     ]
-    sims = [fake_sim("ran", "failed"), fake_sim("rejected")]
+    sims = [fake_sim("ran", "failed"), fake_sim("rejected"), fake_sim("could_not_run")]
     d = write_outdir(
         tmp_path / "seed-1",
         [
@@ -45,8 +45,8 @@ def test_failure_rows(tmp_path: Path) -> None:
     )
     assert (second["condition"], second["failure_reason"], second["safety"]) == ("2", "", "true")
     assert first["check_errors"] == "1"
-    assert first["simulate_calls"] == "2"
-    assert first["simulate_history"] == "ran/failed; rejected"
+    assert first["simulate_calls"] == "2"  # counted calls only, as the run record
+    assert first["simulate_history"] == "ran/failed; rejected; could_not_run"
     assert first["final_program_sha256"] == "abc123"
     assert first["label"] == first["notes"] == ""
     assert third["condition"] == ""

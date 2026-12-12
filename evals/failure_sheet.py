@@ -73,7 +73,7 @@ def rows_for(out_dirs: Sequence[Path]) -> tuple[list[dict[str, str]], int, int]:
             "seed": "" if r.seed is None else str(r.seed),
             "run_id": r.run_id,
             "check_errors": str(check_errors(r)),
-            "simulate_calls": str(len(r.simulate_log)) if r.variant == "C" else "",
+            "simulate_calls": str(r.simulate_calls) if r.variant == "C" else "",  # counted calls
             "simulate_history": simulate_history(r) if r.variant == "C" else "",
             "final_program_sha256": r.final_program_sha256 or "",
             "label": "",
