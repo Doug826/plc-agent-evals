@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import json
+import threading
 import time
 import uuid
 import warnings
@@ -72,6 +73,10 @@ Simulator = Callable[[str, dict[str, Any], str], sim.RunResult]
 CHECK_TOOL = "check_program"
 SIMULATE_TOOL = "simulate"
 SIM_UNAVAILABLE_MSG = "Simulation is not available for this task."
+SIM_BAD_VALUE_MSG = (
+    "Rejected: every value must be a number (true or false for on/off fields) inside the "
+    "range the task states."
+)
 SIM_INFRA_MSG = "The simulator could not run this condition. Try again."
 SIM_CAP_NOTE = "Simulate limit reached: this condition was not run."
 REFUSED_NOTE = "Repair limit reached: this program was not checked. Return your final answer now."
@@ -122,6 +127,9 @@ class Deps:
     sim_config: sim.SimConfig | None = None
     simulations: list[SimulateCall] = field(default_factory=list)
     simulate_used: int = 0  # counted against caps.max_simulate_calls
+    # Pydantic AI may run several tool calls from one response at once; simulate calls
+    # are run one at a time so the cap check and the count cannot race.
+    sim_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
 def check_program(ctx: RunContext[Deps], code: str) -> dict[str, Any]:
@@ -164,8 +172,13 @@ def simulate(ctx: RunContext[Deps], code: str, values: dict[str, Any]) -> dict[s
     Exactly the flow of sim/guard.py: build_condition, check_condition, sim.run,
     filter_for_agent. The agent gets filter_for_agent's dict, a guard rejection
     message, or a neutral "not available" / cap note; never a RunResult.
+    Calls are serialised (see Deps.sim_lock).
     """
-    deps = ctx.deps
+    with ctx.deps.sim_lock:
+        return _simulate(ctx.deps, code, values)
+
+
+def _simulate(deps: Deps, code: str, values: dict[str, Any]) -> dict[str, Any]:
     program_sha = sha256_text(code)
     deps.last_program = code
 
@@ -199,6 +212,13 @@ def simulate(ctx: RunContext[Deps], code: str, values: dict[str, Any]) -> dict[s
         return {"status": "rejected", "message": message}
     except guard.GuardSetupError as exc:
         return unavailable(f"{type(exc).__name__}: {exc}")
+    except (TypeError, ValueError, ArithmeticError) as exc:
+        # A value of the wrong type (e.g. "5" for a number) can fail inside a derive
+        # hook before the range check. Counted like any rejection; the internal error
+        # text is recorded, never shown.
+        deps.simulate_used += 1
+        record("rejected", True, reason=f"{SIM_BAD_VALUE_MSG} | {type(exc).__name__}: {exc}"[:500])
+        return {"status": "rejected", "message": SIM_BAD_VALUE_MSG}
     try:
         result = deps.simulator(deps.task_id, scenario, code)
     except Exception as exc:  # infrastructure fault: not the program's, not counted
