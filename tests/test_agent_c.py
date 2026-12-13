@@ -172,7 +172,7 @@ SECRET_ADDRESS = "M_SECRET_PLANT_ADDRESS"
 
 def _io_summary() -> IOSummary:
     def sig(on: int | None, off: int | None, final: int) -> SignalSummary:
-        return SignalSummary(first_on=on, first_off=off, changes=1, final=final)
+        return SignalSummary(first_on=on, first_off=off, changes=1, last_change=on, final=final)
 
     return IOSummary(
         scans=1600,
@@ -296,8 +296,10 @@ def test_events_show_public_io_only_and_no_grader_words(plcworld_c: Path) -> Non
     assert shown["events"] == {
         "scans_run": 1600,
         "completion_flag": {"address": "Y2", "first_on_scan": 9},
-        "timeline": ["scan 9: Y2 on (completion flag)"],
+        "timeline": ["scan 9: Y2 first on (completion flag)"],
         "output_changes": {"Y2": 1},
+        "last_change_scan": {"Y2": 9},
+        "unobserved": [],
         "final_values": {"X10": 0, "Y2": 1},
     }
     text = _visible_text(messages)

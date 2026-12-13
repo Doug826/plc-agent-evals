@@ -293,14 +293,19 @@ def _events(
     signals = load_public_io(result.task_id, (config or SimConfig.from_env()).plcworld_dir)
     flag = completion_flag(signals)
 
-    # (scan, text) for each output's first on and first off, in public I/O order.
+    # (scan, text) for each output's first on and first off, in public I/O order. Later
+    # switching shows only in output_changes and last_change_scan.
     timeline: list[tuple[int, str]] = []
     changes: dict[str, int] = {}
+    last_change: dict[str, int] = {}
     for signal in signals:
         s = summary.signals.get(signal.address)
         if s is None or signal.direction != "output":
             continue
-        on, off = ("on", "off") if signal.type == "BOOL" else ("non-zero", "back to 0")
+        if signal.type == "BOOL":
+            on, off = "first on", "first off"
+        else:
+            on, off = "first non-zero", "first back to 0"
         note = " (completion flag)" if signal.address == flag else ""
         if s.first_on is not None:
             timeline.append((s.first_on, f"{signal.address} {on}{note}"))
@@ -308,6 +313,8 @@ def _events(
             timeline.append((s.first_off, f"{signal.address} {off}{note}"))
         if s.changes:
             changes[signal.address] = s.changes
+        if s.last_change is not None:
+            last_change[signal.address] = s.last_change
 
     # A scan for a problem only where the evaluator gave one, and only under the public
     # name already in "problems" (two evaluator kinds can share one public name).
@@ -331,6 +338,10 @@ def _events(
         else {"address": flag, "first_on_scan": flag_summary.first_on if flag_summary else None},
         "timeline": lines,
         "output_changes": changes,
+        "last_change_scan": last_change,
+        # Public addresses the simulator does not record for this task: no events for
+        # them does not mean they stayed off.
+        "unobserved": [s.address for s in signals if s.address in summary.unobserved],
         "final_values": {
             s.address: summary.signals[s.address].final
             for s in signals

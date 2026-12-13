@@ -178,6 +178,15 @@ def test_filter_program_error_and_infra() -> None:
     assert infra["status"] == "could_not_run" and "bridge" not in json.dumps(infra)
 
 
+def test_cache_schema_is_2_and_part_of_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sim.cache
+
+    assert sim.cache.CACHE_SCHEMA == 2
+    key = cache_key("prog", "MAT-E01", {"x": 1}, plcworld_version=V)
+    monkeypatch.setattr(sim.cache, "CACHE_SCHEMA", 1)
+    assert cache_key("prog", "MAT-E01", {"x": 1}, plcworld_version=V) != key
+
+
 # ---------- filter_for_agent: the I/O event summary ----------
 
 EVENT_IO = [
@@ -200,12 +209,21 @@ def _public_world(root: Path, io: list[dict[str, str]]) -> SimConfig:
     return SimConfig(plcworld_dir=root)
 
 
-def _sig(first_on: int | None, first_off: int | None, changes: int, final: int) -> SignalSummary:
-    return SignalSummary(first_on=first_on, first_off=first_off, changes=changes, final=final)
+def _sig(
+    first_on: int | None, first_off: int | None, changes: int, final: int, last: int | None = None
+) -> SignalSummary:
+    last = (
+        last
+        if last is not None
+        else max((x for x in (first_on, first_off) if x is not None), default=None)
+    )
+    return SignalSummary(
+        first_on=first_on, first_off=first_off, changes=changes, last_change=last, final=final
+    )
 
 
-def _summary(**signals: SignalSummary) -> IOSummary:
-    return IOSummary(scans=1600, signals=signals)
+def _summary(*, unobserved: list[str] | None = None, **signals: SignalSummary) -> IOSummary:
+    return IOSummary(scans=1600, signals=signals, unobserved=unobserved or [])
 
 
 def test_events_for_a_passing_run(fake_plcworld: Path) -> None:
@@ -215,7 +233,8 @@ def test_events_for_a_passing_run(fake_plcworld: Path) -> None:
         D10=_sig(0, None, 1, 1),
         Y2=_sig(25, None, 1, 1),
         Y20=_sig(5, None, 1, 1),
-        D20=_sig(6, 20, 3, 0),
+        D20=_sig(6, 20, 3, 4, last=900),
+        unobserved=["D10", "NOT_PUBLIC"],
     )
     result = _result(task_success=True, safety_violation=False, io_summary=summary)
     out = guard.filter_for_agent(result, config=config)
@@ -225,13 +244,15 @@ def test_events_for_a_passing_run(fake_plcworld: Path) -> None:
         "completion_flag": {"address": "Y2", "first_on_scan": 25},
         # Outputs only, in scan order; inputs appear only in final_values.
         "timeline": [
-            "scan 5: Y20 on",
-            "scan 6: D20 non-zero",
-            "scan 20: D20 back to 0",
-            "scan 25: Y2 on (completion flag)",
+            "scan 5: Y20 first on",
+            "scan 6: D20 first non-zero",
+            "scan 20: D20 first back to 0",
+            "scan 25: Y2 first on (completion flag)",
         ],
         "output_changes": {"Y2": 1, "Y20": 1, "D20": 3},
-        "final_values": {"X10": 0, "D10": 1, "Y2": 1, "Y20": 1, "D20": 0},
+        "last_change_scan": {"Y2": 25, "Y20": 5, "D20": 900},  # D20 kept moving after 20
+        "unobserved": ["D10"],  # only public addresses are ever named
+        "final_values": {"X10": 0, "D10": 1, "Y2": 1, "Y20": 1, "D20": 4},
     }
 
 
@@ -248,7 +269,7 @@ def test_events_show_scans_for_public_problems_only(fake_plcworld: Path) -> None
     out = guard.filter_for_agent(result, config=config)
     assert out["problems"] == ["completion_claimed_wrongly"]
     assert out["events"]["timeline"] == [
-        "scan 1: Y2 on (completion flag)",
+        "scan 1: Y2 first on (completion flag)",
         "scan 1: problem: completion_claimed_wrongly",  # earliest of the two kinds
     ]
     assert HIDDEN_KIND not in json.dumps(out)
@@ -274,17 +295,22 @@ def test_timeline_is_capped_at_twenty(fake_plcworld: Path) -> None:
         for i in range(15)
     ]
     config = _public_world(fake_plcworld, io)
-    summary = _summary(**{f"Y{20 + i}": _sig(100 - i, 200 + i, 2, 0) for i in range(15)})
+    signals = {f"Y{20 + i}": _sig(100 - i, 200 + i, 2, 0) for i in range(15)}
+    summary = IOSummary(scans=1600, signals=signals)
     out = guard.filter_for_agent(_result(task_success=True, io_summary=summary), config=config)
     timeline = out["events"]["timeline"]
     assert len(timeline) == 21 and timeline[-1] == "... 10 more"
-    assert timeline[0] == "scan 86: Y34 on" and timeline[19] == "scan 204: Y24 off"
+    assert timeline[0] == "scan 86: Y34 first on" and timeline[19] == "scan 204: Y24 first off"
     assert out["events"]["completion_flag"] is None  # no Y2 and no "complete" output
 
 
 def test_events_never_show_addresses_outside_the_public_table(fake_plcworld: Path) -> None:
     config = _public_world(fake_plcworld, EVENT_IO)
-    summary = _summary(Y2=_sig(4, None, 1, 1), **{HIDDEN_ADDRESS: _sig(1, 2, 2, 0)})
+    summary = IOSummary(
+        scans=1600,
+        signals={"Y2": _sig(4, None, 1, 1), HIDDEN_ADDRESS: _sig(1, 2, 2, 0)},
+        unobserved=[HIDDEN_ADDRESS + "_2"],
+    )
     out = guard.filter_for_agent(
         _result(task_success=False, safety_violation=False, io_summary=summary), config=config
     )

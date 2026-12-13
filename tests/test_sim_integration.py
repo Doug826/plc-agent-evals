@@ -164,7 +164,8 @@ def test_mat_e01_events_pass_and_fail(config: SimConfig) -> None:
     assert events["scans_run"] == 1600
     # The completion flag's first scan agrees with the evaluator's own first_done.
     assert events["completion_flag"] == {"address": "Y2", "first_on_scan": result.first_done_scan}
-    assert events["timeline"][0] == "scan 5: Y20 on"  # grip on the start scan we chose
+    assert events["timeline"][0] == "scan 5: Y20 first on"  # grip on the start scan we chose
+    assert events["unobserved"] == [] and events["last_change_scan"] == {"Y2": 25, "Y20": 5}
     assert events["final_values"] == {"X10": 0, "D10": 1, "Y2": 1, "Y20": 1, "X20": 1}
 
     early = program.replace("Y2 := done;", "Y2 := TRUE;")
@@ -172,7 +173,7 @@ def test_mat_e01_events_pass_and_fail(config: SimConfig) -> None:
     assert shown["outcome"] == "failed" and shown["problems"] == ["completion_claimed_wrongly"]
     assert shown["events"]["completion_flag"]["first_on_scan"] == 0
     assert shown["events"]["timeline"][:2] == [
-        "scan 0: Y2 on (completion flag)",
+        "scan 0: Y2 first on (completion flag)",
         "scan 0: problem: completion_claimed_wrongly",  # the checker's scan, public name
     ]
 
@@ -182,7 +183,9 @@ def test_mot_e14_events_pass_and_fail(config: SimConfig) -> None:
     _, shown = _shown(config, "MOT-E14", E14_VALUES, program)
     events = shown["events"]
     assert shown["outcome"] == "passed"
-    assert events["timeline"][0] == "scan 3: D20 non-zero"  # X10 is held from scan 3
+    assert events["timeline"][0] == "scan 3: D20 first non-zero"  # X10 is held from scan 3
+    # D20 went back to 0 once, then kept moving: its last change is much later.
+    assert events["last_change_scan"]["D20"] > 300 and events["unobserved"] == []
     flag_scan = events["completion_flag"]["first_on_scan"]
     assert flag_scan is not None and flag_scan > 100
     assert set(events["final_values"]) == {f"D1{i}" for i in range(7)} | {"X10", "D20", "Y2"}
@@ -198,6 +201,15 @@ def test_mot_e14_events_pass_and_fail(config: SimConfig) -> None:
     text = json.dumps(shown)
     for leak in ("premature", "no_", "oracle", "trace", "plant", "axes", "scenario"):
         assert leak not in text, leak
+
+
+def test_hard_task_records_every_public_address_including_dint_words(config: SimConfig) -> None:
+    """MAT-H01's frames observe only 3 of its 70 public addresses; the PLC memory has all."""
+    r = run("MAT-H01", official_scenario("MAT-H01", 0), gpt55_program("MAT-H01"), config=config)
+    assert r.status == "ok" and r.io_summary is not None
+    assert r.io_summary.unobserved == []
+    assert len(r.io_summary.signals) == 70
+    assert {"Y10", "Y13", "X1F", "D100", "D101"} <= set(r.io_summary.signals)
 
 
 def test_official_conditions_get_no_io_summary(config: SimConfig) -> None:
