@@ -495,7 +495,7 @@ def test_c_sees_both_tools_and_prompt_v4(plcworld_c: Path) -> None:
     text = _visible_text(messages)
     assert "Simulation tool" in text and "at most 3 times" in text
     assert "I/O event summary" in text and "Scans count from 0" in text
-    assert '"events"' in sim_tool.description
+    assert '"events"' in (sim_tool.description or "")
     assert "tested_conditions: leave this as an empty list" not in text
     for word in SECRET_WORDS:
         assert word not in text
