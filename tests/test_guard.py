@@ -145,6 +145,20 @@ def test_filter_maps_rules_to_public_problems_only() -> None:
     assert out["problems"] == ["completion_claimed_wrongly", "safety_requirement_violated"]
 
 
+def test_motion_rule_ids_with_no_prefix_map_to_public_names() -> None:
+    """Motion checkers prefix rule ids with "no_"; the exact id still wins."""
+    out = guard.filter_for_agent(
+        _result(
+            task_success=False,
+            safety_violation=False,
+            failed_rules=["no_premature_completion", "no_result_not_held", "no_excess_sway"],
+        )
+    )
+    assert out["problems"] == ["completion_claimed_wrongly", "result_not_held"]
+    out = guard.filter_for_agent(_result(task_success=False, failure_reason="no_completion"))
+    assert out["problems"] == ["not_completed_in_time"]
+
+
 def test_filter_unknown_failure_is_generic() -> None:
     out = guard.filter_for_agent(
         _result(task_success=False, safety_violation=False, failed_rules=["buffer_limit_x"])

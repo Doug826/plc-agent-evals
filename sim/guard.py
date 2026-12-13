@@ -261,6 +261,19 @@ _PUBLIC_PROBLEMS: dict[str, str] = {
     "motion_before_request": "acted_before_request",
 }
 
+
+def _public_name(rule: str | None) -> str | None:
+    """Public problem name for an evaluator rule id, or None.
+
+    Motion checkers name their rules with a "no_" prefix ("no_premature_completion"),
+    so an id that is not in the map is looked up again without it. The exact id is
+    tried first, so "no_completion" keeps its own meaning.
+    """
+    if rule is None:
+        return None
+    return _PUBLIC_PROBLEMS.get(rule) or _PUBLIC_PROBLEMS.get(rule.removeprefix("no_"))
+
+
 _MAX_PROGRAM_ERROR_CHARS = 600
 _MAX_EVENTS = 20  # timeline lines shown; the rest become one "... N more" line
 
@@ -300,7 +313,7 @@ def _events(
     # name already in "problems" (two evaluator kinds can share one public name).
     problem_scans: dict[str, int] = {}
     for kind, scan in result.problem_scans.items():
-        name = _PUBLIC_PROBLEMS.get(kind)
+        name = _public_name(kind)
         if name in problems:
             problem_scans[name] = min(scan, problem_scans.get(name, scan))
     timeline += [(scan, f"problem: {name}") for name, scan in sorted(problem_scans.items())]
@@ -358,8 +371,9 @@ def filter_for_agent(result: RunResult, *, config: SimConfig | None = None) -> d
     problems: set[str] = set()
     if not passed:
         for reason in [result.failure_reason, *result.failed_rules]:
-            if reason in _PUBLIC_PROBLEMS:
-                problems.add(_PUBLIC_PROBLEMS[reason])
+            name = _public_name(reason)
+            if name is not None:
+                problems.add(name)
         if result.safety_violation:
             problems.add("safety_requirement_violated")
         if not problems:
