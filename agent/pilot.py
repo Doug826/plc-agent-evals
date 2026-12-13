@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from agent.config import (
+    DEFAULT_CAPS,
     PRICES,
     USD_TO_GBP_APPROX,
     VARIANTS,
@@ -92,10 +93,10 @@ PILOT_TASKS: tuple[str, ...] = (
     "MOT-H01",
 )
 
-# Caps for the pilot. Lower than agent.config.DEFAULT_CAPS (32768 output tokens,
-# 8 requests, no total cap) so that the worst case of the default plan stays under
-# the default --max-usd. A total-token cap bounds B; a B run stopped by it is
-# still graded on its last checked program (final_from_last_check).
+# Caps for pilot 1 (11 Dec), kept as run. Lower than agent.config.DEFAULT_CAPS so
+# that the worst case of that plan stayed under the default --max-usd. A total-token
+# cap bounds B; a B run stopped by it is still graded on its last checked program
+# (final_from_last_check).
 PILOT_CAPS = AgentCaps(
     max_model_requests=4,
     max_repairs=2,
@@ -151,11 +152,17 @@ class Preset:
     grade_seconds: dict[str, float] = field(default_factory=dict)  # per program, if timed
 
 
+# All 40 dev tasks at the shared caps (agent.config.DEFAULT_CAPS), Terra at medium effort.
+DEV_TASKS: tuple[str, ...] = tuple(read_split()["dev"])
+DEV_MODELS = ("openai:gpt-6.1-terra",)
+
 PRESETS: dict[str, Preset] = {
     "pilot1": Preset("pilot1", DEFAULT_MODELS, DEFAULT_EFFORTS, PILOT_TASKS, PILOT_CAPS,
                      DEFAULT_OUT_DIR),
     "hard": Preset("hard", HARD_MODELS, ("medium",), HARD_TASKS, HARD_CAPS,
                    REPO_ROOT / "results" / "pilot-hard", HARD_GRADE_SECONDS),
+    "dev": Preset("dev", DEV_MODELS, ("medium",), DEV_TASKS, DEFAULT_CAPS,
+                  REPO_ROOT / "results" / "dev", HARD_GRADE_SECONDS),
 }  # fmt: skip
 
 # Typical-case assumptions for the estimate (not measurements: the pilot measures them).
