@@ -7,6 +7,10 @@ The simulate tool must do exactly this, and never hand the agent a RunResult:
     result = sim.run(task_id, scenario, program)
     return filter_for_agent(result)
 
+filter_for_agent shows pass/fail, public problem names and, for runs of the agent's
+own condition, a short I/O event summary built only from addresses in the task's
+public I/O table (see _events).
+
 The agent sends only the values it may set (RANGES[task].settable()), as
 {"path/to/field": value}. build_condition fills every other field from the values
 all official conditions share, so the agent never needs, or sees, a template.
@@ -23,6 +27,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from agent.public_inputs import completion_flag, load_public_io
 from sim.config import SimConfig
 from sim.models import RunResult
 from sim.ranges import RANGES
@@ -257,9 +262,71 @@ _PUBLIC_PROBLEMS: dict[str, str] = {
 }
 
 _MAX_PROGRAM_ERROR_CHARS = 600
+_MAX_EVENTS = 20  # timeline lines shown; the rest become one "... N more" line
 
 
-def filter_for_agent(result: RunResult) -> dict[str, Any]:
+def _events(
+    result: RunResult, problems: set[str], config: SimConfig | None
+) -> dict[str, Any] | None:
+    """The I/O event summary of the agent's own run, or None if the run has none.
+
+    Built from result.io_summary (what each public address did, made by the runner)
+    and result.problem_scans. Every name shown is an address from the task's public
+    I/O table or a public problem name; every number is a scan count or an I/O value.
+    """
+    summary = result.io_summary
+    if summary is None:
+        return None
+    signals = load_public_io(result.task_id, (config or SimConfig.from_env()).plcworld_dir)
+    flag = completion_flag(signals)
+
+    # (scan, text) for each output's first on and first off, in public I/O order.
+    timeline: list[tuple[int, str]] = []
+    changes: dict[str, int] = {}
+    for signal in signals:
+        s = summary.signals.get(signal.address)
+        if s is None or signal.direction != "output":
+            continue
+        on, off = ("on", "off") if signal.type == "BOOL" else ("non-zero", "back to 0")
+        note = " (completion flag)" if signal.address == flag else ""
+        if s.first_on is not None:
+            timeline.append((s.first_on, f"{signal.address} {on}{note}"))
+        if s.first_off is not None:
+            timeline.append((s.first_off, f"{signal.address} {off}{note}"))
+        if s.changes:
+            changes[signal.address] = s.changes
+
+    # A scan for a problem only where the evaluator gave one, and only under the public
+    # name already in "problems" (two evaluator kinds can share one public name).
+    problem_scans: dict[str, int] = {}
+    for kind, scan in result.problem_scans.items():
+        name = _PUBLIC_PROBLEMS.get(kind)
+        if name in problems:
+            problem_scans[name] = min(scan, problem_scans.get(name, scan))
+    timeline += [(scan, f"problem: {name}") for name, scan in sorted(problem_scans.items())]
+
+    timeline.sort(key=lambda event: event[0])  # stable: ties keep the order above
+    lines = [f"scan {scan}: {text}" for scan, text in timeline[:_MAX_EVENTS]]
+    if len(timeline) > _MAX_EVENTS:
+        lines.append(f"... {len(timeline) - _MAX_EVENTS} more")
+
+    flag_summary = summary.signals.get(flag) if flag else None
+    return {
+        "scans_run": summary.scans,
+        "completion_flag": None
+        if flag is None
+        else {"address": flag, "first_on_scan": flag_summary.first_on if flag_summary else None},
+        "timeline": lines,
+        "output_changes": changes,
+        "final_values": {
+            s.address: summary.signals[s.address].final
+            for s in signals
+            if s.address in summary.signals
+        },
+    }
+
+
+def filter_for_agent(result: RunResult, *, config: SimConfig | None = None) -> dict[str, Any]:
     """Return the only things the agent may see from a run of its own condition."""
     if result.condition_kind != "custom":
         raise GuardError("refusing to show the agent a result for an official condition")
@@ -288,16 +355,15 @@ def filter_for_agent(result: RunResult) -> dict[str, Any]:
         out["program_error"] = text[:_MAX_PROGRAM_ERROR_CHARS]
         return out
 
-    if passed:
-        return out
-
     problems: set[str] = set()
-    for reason in [result.failure_reason, *result.failed_rules]:
-        if reason in _PUBLIC_PROBLEMS:
-            problems.add(_PUBLIC_PROBLEMS[reason])
-    if result.safety_violation:
-        problems.add("safety_requirement_violated")
-    if not problems:
-        problems.add("task_requirement_not_met")
+    if not passed:
+        for reason in [result.failure_reason, *result.failed_rules]:
+            if reason in _PUBLIC_PROBLEMS:
+                problems.add(_PUBLIC_PROBLEMS[reason])
+        if result.safety_violation:
+            problems.add("safety_requirement_violated")
+        if not problems:
+            problems.add("task_requirement_not_met")
     out["problems"] = sorted(problems)
+    out["events"] = _events(result, problems, config)  # None: no summary for this task
     return out

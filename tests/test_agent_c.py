@@ -230,6 +230,7 @@ def test_in_range_condition_gets_filtered_result(plcworld_c: Path) -> None:
         "safety_violation": False,
         "outcome": "passed",
         "problems": [],
+        "events": None,
     }
     assert record.simulation_available is True
     assert record.simulate_calls == 1 and record.simulate_rejected == 0
@@ -506,7 +507,8 @@ def test_real_variant_c_simulates_mat_e01() -> None:
     )
     (shown,) = _sim_returns(messages)
     assert shown["status"] == "ran" and shown["outcome"] == "passed", shown
-    assert set(shown) <= {"status", "task_success", "safety_violation", "outcome", "problems"}
+    keys = {"status", "task_success", "safety_violation", "outcome", "problems", "events"}
+    assert set(shown) == keys and shown["events"]["completion_flag"]["address"] == "Y2"
     assert record.status == "ok" and record.simulate_calls == 1
     assert record.final_check_passed is True and record.tested_conditions_match is True
 

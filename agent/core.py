@@ -226,7 +226,7 @@ def _simulate(deps: Deps, code: str, values: dict[str, Any]) -> dict[str, Any]:
             "could_not_run", False, reason=f"simulator_exception: {type(exc).__name__}: {exc}"[:500]
         )
         return {"status": "could_not_run", "message": SIM_INFRA_MSG}
-    shown = guard.filter_for_agent(result)
+    shown = guard.filter_for_agent(result, config=deps.sim_config)
     if shown.get("status") != "ran":
         # Infrastructure error: shown as could_not_run, recorded, not counted against C.
         record("could_not_run", False, reason=(result.infra_reason or "unknown")[:500])
