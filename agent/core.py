@@ -253,14 +253,17 @@ def simulate_description(task_id: str) -> str:
         'or {"status": "rejected" | "unavailable" '
         '| "could_not_run" | "refused", "message": ...}. A rejected condition still uses '
         "one of your simulate calls; could_not_run does not.\n"
-        '"events" summarises the I/O of your own run (null if not available for this task): '
-        '{"scans_run", "completion_flag": {"address", "first_on_scan"}, "timeline": '
-        '[lines like "scan 5: Y20 on", "scan 40: Y20 off", "scan 3: D20 non-zero", '
-        '"scan 90: D20 back to 0", "scan 12: problem: <problem>"] (each output\'s first on '
-        'and first off only; at most 20 lines in scan order, then "... N more"), '
-        '"output_changes": {<output>: scans that changed it}, "final_values": {<address>: '
-        "value after the last scan}}. Addresses are those of the task's I/O table; scans "
-        "count from 0; a problem has a scan only where one is available.\n"
+        '"events" summarises the I/O of your own run, or is null on tasks whose simulator '
+        'does not report I/O: {"scans_run", "completion_flag": {"address", "first_on_scan"}, '
+        '"timeline": [lines "scan <n>: <output> first on" | "first off" (BOOL outputs), '
+        '"scan <n>: <output> first non-zero" | "first back to 0" (numeric outputs), '
+        '"scan <n>: problem: <problem>"] (only each output\'s first on and first off; at most '
+        '20 lines in scan order, then "... N more"), "output_changes": {<output>: scans that '
+        'changed it}, "last_change_scan": {<output>: last scan that changed it}, '
+        '"unobserved": [addresses the simulator does not record], "final_values": '
+        "{<address>: value after the last scan}}. Addresses are those of the task's I/O "
+        "table, and only recorded addresses appear; scans count from 0; a problem has a scan "
+        "only where one is available.\n"
         f"Settable fields for this task: {fields}"
     )
 
