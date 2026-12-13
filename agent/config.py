@@ -53,12 +53,15 @@ class AgentCaps:
 # TO BE FIXED BY DOUG: placeholder caps for B and C (C uses this same caps object).
 # 32768 output tokens matches the default of PLCWorld's scripts/generate_once.py;
 # the others are guesses.
+# Shared caps for B and C (Doug, 12 Dec 2026). The 12 Dec B against C shakedown hit the
+# old 4-request cap 4 times in C and never in B, so requests went from 4 to 6; the rest
+# is unchanged from that run. B never uses max_simulate_calls.
 DEFAULT_CAPS = AgentCaps(
-    max_model_requests=8,  # TO BE FIXED BY DOUG
-    max_repairs=3,  # TO BE FIXED BY DOUG
-    max_output_tokens=32768,  # TO BE FIXED BY DOUG
-    max_total_tokens=None,  # TO BE FIXED BY DOUG
-    max_simulate_calls=4,  # TO BE FIXED BY DOUG
+    max_model_requests=6,
+    max_repairs=2,
+    max_output_tokens=32768,
+    max_total_tokens=120_000,
+    max_simulate_calls=4,
 )
 
 

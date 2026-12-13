@@ -547,3 +547,25 @@ def test_c_summary_has_simulate_table() -> None:
     assert s.mean_simulate_calls == 2 and s.mean_simulate_rejected == 1
     assert s.runs_tested_conditions_mismatch == 1 and s.runs_simulation_unavailable == 0
     assert "## Simulate (C)" in pilot.render_summary([s], CAPS)
+
+
+def test_dev_preset_uses_the_shared_caps_on_all_dev_tasks() -> None:
+    from agent.config import DEFAULT_CAPS
+    from agent.repo import read_split
+
+    dev = pilot.PRESETS["dev"]
+    assert dev.caps == DEFAULT_CAPS
+    assert set(dev.tasks) == set(read_split()["dev"]) and len(dev.tasks) == 40
+    assert pilot.check_dev_tasks(dev.tasks) == list(dev.tasks)
+
+
+def test_shared_caps_decided_12_dec() -> None:
+    from agent.config import DEFAULT_CAPS
+
+    assert (
+        DEFAULT_CAPS.max_model_requests,
+        DEFAULT_CAPS.max_repairs,
+        DEFAULT_CAPS.max_output_tokens,
+        DEFAULT_CAPS.max_total_tokens,
+        DEFAULT_CAPS.max_simulate_calls,
+    ) == (6, 2, 32768, 120_000, 4)
