@@ -11,13 +11,20 @@ It reads one JSON request on stdin:
       "task_id": "MAT-E01",
       "official_index": 0,          # or null when "scenario" is given
       "scenario": null,             # or a dict shaped like the task's official scenarios
-      "program": "PROGRAM ... END_PROGRAM"
+      "program": "PROGRAM ... END_PROGRAM",
+      "watch": ["X10", "Y2", ...]   # optional: public I/O addresses to summarise
     }
 
 and prints one JSON line on stdout: {"result": {...}} with the evaluator's
 result dict (stamped like evaluate.py does, plus trace_sha256), or
 {"runner_error": {...}} if the runner itself failed before a result existed.
 Anything the evaluator prints goes to stderr so stdout stays parseable.
+
+With "watch" (sent for custom conditions only), the result also gets "io_summary":
+for each watched address, the first scan it was on, the first scan it went back to
+zero, how many scans changed it, and its final value (see _io_summary). Only the
+common backend's frames hold PLC values by address, so other backends get none.
+The frames themselves are never returned.
 
 PLCWorld files are never modified. A custom scenario is run by patching the
 evaluator in memory, one index past the task's registered conditions:
@@ -181,10 +188,48 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
             result = backend.evaluate(task_id, program, index, True)
             frames = result.pop("frames", [])
         ev.stamp(result, row)
+        watch = [str(a) for a in request.get("watch") or []]
+        if watch and backend_name == "common":
+            result["io_summary"] = _io_summary(frames, watch)
         raw = json.dumps(frames, ensure_ascii=False, separators=(",", ":")).encode()
         result["trace_sha256"] = hashlib.sha256(raw).hexdigest()
     ev.verify()
     return result
+
+
+def _io_summary(frames: list[dict[str, Any]], watch: list[str]) -> dict[str, Any]:
+    """Summarise the watched addresses over the run, from the PLC values in each frame.
+
+    A common-backend frame's "plc" holds the program's I/O after that scan, by address
+    ("bits" for BOOL, "words" for INT/DINT). "On" means non-zero, and the value before
+    the first scan counts as 0. Scans count from 0, as in the frames. Addresses that no
+    frame holds are left out.
+    """
+    previous: dict[str, Any] = {a: 0 for a in watch}
+    summary: dict[str, dict[str, Any]] = {}
+    for frame in frames:
+        plc = frame.get("plc") or {}
+        values = {**(plc.get("bits") or {}), **(plc.get("words") or {})}
+        scan = int(frame["scan"])
+        for address in watch:
+            if address not in values:
+                continue
+            value = values[address]
+            s = summary.setdefault(
+                address, {"first_on": None, "first_off": None, "changes": 0, "final": None}
+            )
+            if value != previous[address]:
+                s["changes"] += 1
+            if value and s["first_on"] is None:
+                s["first_on"] = scan
+            elif not value and s["first_on"] is not None and s["first_off"] is None:
+                s["first_off"] = scan
+            s["final"] = value
+            previous[address] = value
+    return {
+        "scans": len(frames),
+        "signals": {a: summary[a] for a in watch if a in summary},
+    }
 
 
 GATE_TIMEOUT_S = 15  # what PLCWorld's evaluators allow the gate
