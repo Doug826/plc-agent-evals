@@ -26,6 +26,7 @@ from pydantic_ai.messages import (
 )
 from pydantic_ai.models.function import AgentInfo, FunctionModel
 from test_agent import FIXTURES, GOOD, PLCWORLD, FakeChecker, needs_plcworld
+from test_public_io import _add_spec, _set_prompt
 
 import sim
 from agent.config import AgentCaps
@@ -42,6 +43,7 @@ from agent.core import (
 )
 from agent.prompt import assemble
 from agent.public_inputs import load_public_task
+from sim.models import IOSummary, SignalSummary
 from sim.ranges import RANGES, UNRESOLVED
 
 GRIP = "parameters/parent_parameters/grip_seconds"
@@ -123,9 +125,12 @@ def plcworld_c(fake_plcworld: Path) -> Path:
 class FakeSimulator:
     """Stands in for sim.run: records scenarios, returns a grader-side RunResult."""
 
-    def __init__(self, *, success: bool = True, infra: str | None = None) -> None:
+    def __init__(
+        self, *, success: bool = True, infra: str | None = None, events: bool = False
+    ) -> None:
         self.success = success
         self.infra = infra  # "status": an infra_error result; "raise": an exception
+        self.events = events  # add an I/O summary holding a hidden address and rule
         self.calls: list[tuple[str, dict[str, Any], str]] = []
 
     def __call__(self, task_id: str, scenario: dict[str, Any], program: str) -> sim.RunResult:
@@ -157,7 +162,33 @@ class FakeSimulator:
             program_sha256=_sha(program.encode()),
             trace_sha256=SECRET_TRACE,
             raw={"scenario_index": 1, "oracle": SECRET_RULE, "trace_sha256": SECRET_TRACE},
+            problem_scans={SECRET_RULE: 4, "false_completion": 2} if self.events else {},
+            io_summary=_io_summary() if self.events else None,
         )
+
+
+SECRET_ADDRESS = "M_SECRET_PLANT_ADDRESS"
+
+
+def _io_summary() -> IOSummary:
+    def sig(on: int | None, off: int | None, final: int) -> SignalSummary:
+        return SignalSummary(first_on=on, first_off=off, changes=1, last_change=on, final=final)
+
+    return IOSummary(
+        scans=1600,
+        signals={"X10": sig(5, 6, 0), "Y2": sig(9, None, 1), SECRET_ADDRESS: sig(1, None, 7)},
+    )
+
+
+def _add_public_io(root: Path) -> None:
+    """Give the fake MAT-E01 a public I/O table (X10 input, Y2 output) in prompt and spec."""
+    io = [
+        {"address": "X10", "direction": "input", "type": "BOOL", "meaning": "Start."},
+        {"address": "Y2", "direction": "output", "type": "BOOL", "meaning": "Completion claim."},
+    ]
+    table = "| X10 | BOOL | input | Start. |\n| Y2 | BOOL | output | Completion claim. |\n"
+    _set_prompt(root, "# MAT-E01 public prompt\n\n" + table)
+    _add_spec(root, io)
 
 
 def _visible_text(messages: list[ModelMessage]) -> str:
@@ -230,6 +261,7 @@ def test_in_range_condition_gets_filtered_result(plcworld_c: Path) -> None:
         "safety_violation": False,
         "outcome": "passed",
         "problems": [],
+        "events": None,
     }
     assert record.simulation_available is True
     assert record.simulate_calls == 1 and record.simulate_rejected == 0
@@ -254,6 +286,29 @@ def test_result_never_shows_grader_side_fields(plcworld_c: Path) -> None:
     dumped = record.model_dump_json()
     for word in (SECRET_RULE, SECRET_TRACE, SECRET_ID, SECRET_FIXED):
         assert word not in dumped
+
+
+def test_events_show_public_io_only_and_no_grader_words(plcworld_c: Path) -> None:
+    _add_public_io(plcworld_c)
+    simulator = FakeSimulator(success=False, events=True)
+    record, messages = _run_c(plcworld_c, _script([IN_RANGE]), simulator=simulator)
+    (shown,) = _sim_returns(messages)
+    assert shown["events"] == {
+        "scans_run": 1600,
+        "completion_flag": {"address": "Y2", "first_on_scan": 9},
+        "timeline": ["scan 9: Y2 first on (completion flag)"],
+        "output_changes": {"Y2": 1},
+        "last_change_scan": {"Y2": 9},
+        "unobserved": [],
+        "final_values": {"X10": 0, "Y2": 1},
+    }
+    text = _visible_text(messages)
+    for word in (*SECRET_WORDS, SECRET_ADDRESS):
+        assert word not in text, word
+    # SECRET_RULE has a scan but no public name; false_completion has a scan but was not
+    # the verdict's problem: neither reaches the timeline.
+    assert shown["problems"] == ["task_requirement_not_met"]
+    assert record.simulate_calls == 1
 
 
 def test_out_of_range_is_rejected_and_counts(plcworld_c: Path) -> None:
@@ -426,7 +481,7 @@ def test_tool_description_lists_settable_fields_only(plcworld_c: Path) -> None:
     assert "not available" in simulate_description("NO-SUCH-TASK")
 
 
-def test_c_sees_both_tools_and_prompt_v3(plcworld_c: Path) -> None:
+def test_c_sees_both_tools_and_prompt_v4(plcworld_c: Path) -> None:
     seen: list[AgentInfo] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -438,9 +493,11 @@ def test_c_sees_both_tools_and_prompt_v3(plcworld_c: Path) -> None:
     assert names == {CHECK_TOOL, SIMULATE_TOOL}
     sim_tool = next(t for t in seen[0].function_tools if t.name == SIMULATE_TOOL)
     assert sim_tool.description == simulate_description("MAT-E01")
-    assert record.prompt_version == "v3"
+    assert record.prompt_version == "v4"
     text = _visible_text(messages)
     assert "Simulation tool" in text and "at most 3 times" in text
+    assert "I/O event summary" in text and "Scans count from 0" in text
+    assert '"events"' in (sim_tool.description or "")
     assert "tested_conditions: leave this as an empty list" not in text
     for word in SECRET_WORDS:
         assert word not in text
@@ -453,7 +510,8 @@ def test_a_and_b_prompt_content_unchanged_from_v2(plcworld_c: Path) -> None:
         tools = tool_descriptions(variant, "MAT-E01")
         v2 = assemble(task, variant, CAPS, schema, tools, version="v2")
         v3 = assemble(task, variant, CAPS, schema, tools, version="v3")
-        assert v2.system == v3.system and v2.user == v3.user
+        v4 = assemble(task, variant, CAPS, schema, tools, version="v4")
+        assert v2.system == v3.system == v4.system and v2.user == v3.user == v4.user
         assert SIMULATE_TOOL not in tools
 
 
@@ -463,7 +521,7 @@ def test_prompt_hash_differs_for_c(plcworld_c: Path) -> None:
     b, _ = run_agent(
         "B", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=plcworld_c, checker=FakeChecker()
     )
-    assert c.prompt_hash != b.prompt_hash and b.prompt_version == "v3"
+    assert c.prompt_hash != b.prompt_hash and b.prompt_version == "v4"
 
 
 def test_b_unchanged_has_no_simulate(plcworld_c: Path) -> None:
@@ -506,7 +564,12 @@ def test_real_variant_c_simulates_mat_e01() -> None:
     )
     (shown,) = _sim_returns(messages)
     assert shown["status"] == "ran" and shown["outcome"] == "passed", shown
-    assert set(shown) <= {"status", "task_success", "safety_violation", "outcome", "problems"}
+    keys = {"status", "task_success", "safety_violation", "outcome", "problems", "events"}
+    assert set(shown) == keys
+    events = shown["events"]
+    assert events["completion_flag"]["address"] == "Y2"
+    assert events["completion_flag"]["first_on_scan"] is not None
+    assert set(events["final_values"]) == {"X10", "D10", "Y2", "Y20", "X20"}
     assert record.status == "ok" and record.simulate_calls == 1
     assert record.final_check_passed is True and record.tested_conditions_match is True
 
