@@ -22,9 +22,11 @@ Anything the evaluator prints goes to stderr so stdout stays parseable.
 
 With "watch" (sent for custom conditions only), the result also gets "io_summary":
 for each watched address, the first scan it was on, the first scan it went back to
-zero, how many scans changed it, and its final value (see _io_summary). Only the
-common backend's frames hold PLC values by address, so other backends get none.
-The frames themselves are never returned.
+zero, how many scans changed it, the last scan that changed it and its final value,
+plus the watched addresses the run never recorded (see _io_summary). The values are
+read from the PLC memory after each scan (_record_scans): the frames hold only the
+addresses PLCWorld observes, which on some tasks is a few of the public ones. Common
+backend only; other backends get no summary. Nothing else is returned.
 
 PLCWorld files are never modified. A custom scenario is run by patching the
 evaluator in memory, one index past the task's registered conditions:
@@ -182,44 +184,69 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
         else:
             raise ValueError("Unsupported backend: " + str(backend_name))
 
+        watch = [str(a) for a in request.get("watch") or []]
+        scans = _record_scans(backend, watch) if watch and backend_name == "common" else None
         if backend_name == "common":
             result, frames = backend.run_case(task_id, program, index)
         else:
             result = backend.evaluate(task_id, program, index, True)
             frames = result.pop("frames", [])
         ev.stamp(result, row)
-        watch = [str(a) for a in request.get("watch") or []]
-        if watch and backend_name == "common":
-            result["io_summary"] = _io_summary(frames, watch)
+        if scans is not None:
+            # One recorded scan per frame; a scan that raised has no frame.
+            result["io_summary"] = _io_summary(scans[: len(frames)], watch)
         raw = json.dumps(frames, ensure_ascii=False, separators=(",", ":")).encode()
         result["trace_sha256"] = hashlib.sha256(raw).hexdigest()
     ev.verify()
     return result
 
 
-def _io_summary(frames: list[dict[str, Any]], watch: list[str]) -> dict[str, Any]:
-    """Summarise the watched addresses over the run, from the PLC values in each frame.
+def _record_scans(backend: Any, watch: list[str]) -> list[dict[str, Any]]:
+    """Record the watched addresses' values after every program scan; return the list.
 
-    A common-backend frame's "plc" holds the program's I/O after that scan, by address
-    ("bits" for BOOL, "words" for INT/DINT). "On" means non-zero, and the value before
-    the first scan counts as 0. Scans count from 0, as in the frames. Addresses that no
-    frame holds are left out.
+    Wraps the common backend's Runtime.run_scan, which stores the bridge's values for
+    every address in the task's binding in runtime.memory.values (uppercase address ->
+    int, for BOOL, INT and DINT alike). It only reads them: the run, the frames and the
+    verdict are unchanged. One process per run, so the patch never outlives it.
+    """
+    scans: list[dict[str, Any]] = []
+    original = backend.Runtime.run_scan
+
+    def run_scan(self: Any, inputs: Any) -> None:
+        original(self, inputs)
+        values = self.memory.values
+        scans.append({a: values[a.upper()] for a in watch if a.upper() in values})
+
+    backend.Runtime.run_scan = run_scan
+    return scans
+
+
+def _io_summary(scans: list[dict[str, Any]], watch: list[str]) -> dict[str, Any]:
+    """Summarise the watched addresses over the run, one values dict per scan.
+
+    "On" means non-zero, and the value before the first scan counts as 0. Scans count
+    from 0. Addresses no scan recorded are listed in "unobserved", in watch order.
     """
     previous: dict[str, Any] = {a: 0 for a in watch}
     summary: dict[str, dict[str, Any]] = {}
-    for frame in frames:
-        plc = frame.get("plc") or {}
-        values = {**(plc.get("bits") or {}), **(plc.get("words") or {})}
-        scan = int(frame["scan"])
+    for scan, values in enumerate(scans):
         for address in watch:
             if address not in values:
                 continue
             value = values[address]
             s = summary.setdefault(
-                address, {"first_on": None, "first_off": None, "changes": 0, "final": None}
+                address,
+                {
+                    "first_on": None,
+                    "first_off": None,
+                    "changes": 0,
+                    "last_change": None,
+                    "final": None,
+                },
             )
             if value != previous[address]:
                 s["changes"] += 1
+                s["last_change"] = scan
             if value and s["first_on"] is None:
                 s["first_on"] = scan
             elif not value and s["first_on"] is not None and s["first_off"] is None:
@@ -227,8 +254,9 @@ def _io_summary(frames: list[dict[str, Any]], watch: list[str]) -> dict[str, Any
             s["final"] = value
             previous[address] = value
     return {
-        "scans": len(frames),
+        "scans": len(scans),
         "signals": {a: summary[a] for a in watch if a in summary},
+        "unobserved": [a for a in watch if a not in summary],
     }
 
 

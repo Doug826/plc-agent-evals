@@ -22,6 +22,7 @@ class SignalSummary(BaseModel):
     first_on: int | None  # first scan it was on
     first_off: int | None  # first scan it was back to 0 after first_on
     changes: int  # scans in which its value changed
+    last_change: int | None = None  # last scan in which its value changed
     final: int | float | None  # value after the last scan
 
 
@@ -29,14 +30,16 @@ class IOSummary(BaseModel):
     """Per-address summary of one custom run, made by sim/_runner.py from the frames.
 
     Only addresses from the task's public I/O table are summarised (sim.wrapper sends
-    that list), and only for custom conditions on the common backend, the one whose
-    frames hold PLC values by address.
+    that list), and only for custom conditions on the common backend. Values come from
+    the PLC memory after each scan; public addresses the task's binding does not
+    connect, so the run never records, are listed in `unobserved`.
     """
 
     model_config = ConfigDict(frozen=True)
 
     scans: int  # scans executed
     signals: dict[str, SignalSummary]  # address -> summary, in public I/O order
+    unobserved: list[str] = Field(default_factory=list)  # public, never recorded
 
 
 class RunResult(BaseModel):
