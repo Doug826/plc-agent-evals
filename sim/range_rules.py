@@ -258,36 +258,35 @@ def start_scan_kept_at(
 
 
 # Request lists (the hard motion tasks' "jobs"). The agent writes each request's
-# ranged fields; derive numbers the requests (id 1, 2, ...) and adds the fields with
-# no stated range at their fixed value (e.g. "record": null), overwriting any given.
+# ranged fields; derive puts each lane's requests in order of arrival_ms (keeping the
+# slots each lane occupies), numbers the requests (id 1, 2, ...) and adds the fields
+# with no stated range at their fixed value (e.g. "record": null), overwriting any
+# given.
 
 _MAX_DINT = 2**31 - 1
 
 
 def request_list(
-    fields: Mapping[str, Rule], *, lengths: Sequence[int], fixed: Mapping[str, Any]
+    fields: Mapping[str, Rule], *, min_requests: int, max_requests: int, fixed: Mapping[str, Any]
 ) -> Rule:
     """Rule for a list of request objects, checked after derive.
 
     Each request has exactly id, `fields` and `fixed`. ids must be distinct whole
     numbers from 1 (any such ids, so that an official condition is accepted as it
-    stands); derive replaces them. The number of requests must be one of `lengths`.
-    Requests on the same lane are taken one at a time in list order, so they must be
-    listed in order of arrival_ms.
+    stands); derive replaces them.
     """
     keys = {"id", *fields, *fixed}
     added = ", ".join(["id", *fixed])
     shape = (
-        "must keep this task's request structure: a list of requests, each an object "
+        f"must be a list of {min_requests} to {max_requests} requests, each an object "
         f"with exactly {', '.join(fields)} ({added} added for you)"
     )
     fixed_text = {k: json.dumps(v, sort_keys=True) for k, v in fixed.items()}
 
     def rule(value: Any) -> str | None:
-        if not isinstance(value, list) or len(value) not in lengths:
+        if not isinstance(value, list) or not min_requests <= len(value) <= max_requests:
             return shape
         ids: set[int] = set()
-        last_arrival: dict[Any, Any] = {}
         for entry in value:
             if not isinstance(entry, dict) or set(entry) != keys:
                 return shape
@@ -307,22 +306,35 @@ def request_list(
             ):
                 return shape
             ids.add(request_id)
-            lane, arrival = entry.get("lane"), entry.get("arrival_ms")
-            if lane in last_arrival and arrival < last_arrival[lane]:
-                return "requests on the same lane must be listed in order of arrival_ms"
-            last_arrival[lane] = arrival
         return None
 
     return rule
 
 
+def _arrival_key(entry: Any) -> float:
+    arrival: Any = entry.get("arrival_ms") if isinstance(entry, dict) else None
+    return float(arrival) if _is_number(arrival) else math.inf
+
+
 def number_requests(path: str, fixed: Mapping[str, Any]) -> Derive:
-    """Derive hook for request_list: ids 1, 2, ... and the fixed fields."""
+    """Derive hook for request_list: each lane in arrival order, ids 1, 2, ... and the
+    fixed fields. The plant takes a lane's requests one at a time in list order, so
+    sorting makes arrival_ms mean what it says whatever order the agent wrote."""
 
     def derive(scenario: dict[str, Any]) -> None:
         requests = scenario.get(path)
         if not isinstance(requests, list):
             return
+        lanes: dict[str, list[int]] = {}
+        for index, entry in enumerate(requests):
+            lane = entry.get("lane") if isinstance(entry, dict) else None
+            lanes.setdefault(json.dumps(lane, sort_keys=True), []).append(index)
+        ordered = list(requests)
+        for slots in lanes.values():
+            for slot, entry in zip(
+                slots, sorted((requests[i] for i in slots), key=_arrival_key), strict=True
+            ):
+                ordered[slot] = entry
         scenario[path] = [
             {
                 "id": number,
@@ -331,7 +343,7 @@ def number_requests(path: str, fixed: Mapping[str, Any]) -> Derive:
             }
             if isinstance(entry, dict)
             else entry
-            for number, entry in enumerate(requests, start=1)
+            for number, entry in enumerate(ordered, start=1)
         ]
 
     return derive

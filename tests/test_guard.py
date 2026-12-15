@@ -124,10 +124,15 @@ def test_mat_h05_rejects_are_the_two_public_choices() -> None:
     rule = RANGES["MAT-H05"].rules["parameters/rejects"]
     assert "parameters/rejects" in RANGES["MAT-H05"].settable()
     assert rule([2, 5]) is None and rule([1, 4]) is None and rule([2.0, 5.0]) is None
-    assert rule([5, 2]) and rule([1, 5]) and rule([2]) and rule("2,5")
+    for bad in ([5, 2], [4, 1], [1, 5], [2, 4], [2], [2, 5, 1], [3, 6], "2,5", None):
+        assert rule(bad), bad
 
 
-_H11_JOB = {"lane": 0, "target": 90, "aux": 700, "arrival_ms": 40, "deadline_ms": 180000}
+def test_mat_h05_seat_gap_is_8_or_12_mm() -> None:
+    rule = RANGES["MAT-H05"].rules["parameters/seat_gap"]
+    assert rule(0.008) is None and rule(0.012) is None
+    for bad in (0.0079, 0.0081, 0.01, 0.0119, 0.0121, 8, 12, 0, True):
+        assert rule(bad), bad
 
 
 def _jobs(task_id: str, *jobs: dict[str, Any]) -> list[dict[str, Any]]:
@@ -139,58 +144,112 @@ def _jobs(task_id: str, *jobs: dict[str, Any]) -> list[dict[str, Any]]:
     return scenario["jobs"]
 
 
-@pytest.mark.parametrize("task_id", ["MOT-H02", "MOT-H04", "MOT-H07", "MOT-H09", "MOT-H11"])
+# Per-request bounds from each prompt's "Request and response ranges" table:
+# {task: {field: (min, max)}}. Written out again here so that widening (or narrowing)
+# any bound in sim/ranges_motion.py fails a test.
+_JOB_BOUNDS: dict[str, dict[str, tuple[int, int]]] = {
+    "MOT-H01": {
+        "lane": (0, 1),
+        "target": (90, 90),
+        "aux": (690, 710),
+        "arrival_ms": (50, 8000),
+        "deadline_ms": (90000, 90000),
+    },
+    **{
+        task_id: {
+            "lane": (0, 1),
+            "target": (90, 180),
+            "aux": (700, 700),
+            "arrival_ms": (40, 10000),
+            "deadline_ms": deadline,
+            "cancel_after_ms": (0, 0),
+        }
+        for task_id, deadline in (
+            ("MOT-H02", (180000, 180000)),
+            ("MOT-H04", (180000, 180000)),
+            ("MOT-H07", (180000, 220000)),
+            ("MOT-H09", (180000, 270000)),
+            ("MOT-H11", (65000, 180000)),
+        )
+    },
+}
+
+
+def _low_job(task_id: str) -> dict[str, Any]:
+    return {name: lo for name, (lo, _) in _JOB_BOUNDS[task_id].items()}
+
+
+@pytest.mark.parametrize("task_id", sorted(_JOB_BOUNDS))
 def test_jobs_rule_bounds_each_request(task_id: str) -> None:
     rule = RANGES[task_id].rules["jobs"]
-    a = {**_H11_JOB, "cancel_after_ms": 0}
-    b = {**a, "lane": 1, "target": 180, "arrival_ms": 10000}
-    built = _jobs(task_id, a, b)
-    assert [j["id"] for j in built] == [1, 2] and all(j["record"] is None for j in built)
+    low = _low_job(task_id)
+    high = {name: hi for name, (_, hi) in _JOB_BOUNDS[task_id].items()}
+    built = _jobs(task_id, low, high)
     assert rule(built) is None
-    assert rule(_jobs(task_id, a, b, {**a, "arrival_ms": 8000}, b)) is None  # four requests
-    for bad in (
-        {"lane": 2},
-        {"lane": 0.5},
-        {"target": 89},
-        {"target": 181},
-        {"aux": 701},
-        {"arrival_ms": 39},
-        {"arrival_ms": 10001},
-        {"deadline_ms": 64999},
-        {"deadline_ms": 270001},
-        {"cancel_after_ms": 1},
-    ):
-        problem = rule(_jobs(task_id, {**a, **bad}, b))
-        assert problem and problem.startswith("each request's"), (bad, problem)
-    assert rule(_jobs(task_id, a)) and rule(_jobs(task_id, a, b, a))  # length kept
-    assert rule(_jobs(task_id, {**a, "extra": 1}, b))
-    assert rule(_jobs(task_id, {k: v for k, v in a.items() if k != "aux"}, b))
-    assert rule([{**built[0], "record": 3}, built[1]])  # record is fixed
-    assert rule([built[0], {**built[1], "id": 1}])  # ids distinct
-    # Requests on one lane are taken in list order, so they arrive in that order.
-    late_first = _jobs(task_id, {**a, "arrival_ms": 5000}, b, a, b)
-    assert rule(late_first) == "requests on the same lane must be listed in order of arrival_ms"
+    assert [j["id"] for j in built] == [1, 2]
+    if task_id == "MOT-H01":
+        assert set(built[0]) == {"id", *low}  # no cancel field, no record
+    else:
+        assert all(j["record"] is None for j in built)
+    for name, (lo, hi) in _JOB_BOUNDS[task_id].items():
+        for value in (lo, hi):
+            assert rule(_jobs(task_id, {**low, name: value}, high)) is None, (name, value)
+        for value in (lo - 1, hi + 1, lo + 0.5 if lo < hi else lo - 0.5, str(lo), None, True):
+            problem = rule(_jobs(task_id, {**low, name: value}, high))
+            assert problem and problem.startswith(f"each request's {name} "), (name, value)
+    # Shape: exactly the ranged fields; record fixed; ids distinct.
+    assert rule(_jobs(task_id, {**low, "extra": 1}, high))
+    assert rule(_jobs(task_id, {k: v for k, v in low.items() if k != "aux"}, high))
+    if task_id != "MOT-H01":
+        assert rule([{**built[0], "record": 3}, built[1]])
+    assert rule([built[0], {**built[1], "id": 1}])
+    if task_id == "MOT-H01":
+        assert rule(_jobs(task_id, {**low, "cancel_after_ms": 0}, high))
 
 
-def test_mot_h01_jobs_have_no_cancel_or_record() -> None:
-    rule = RANGES["MOT-H01"].rules["jobs"]
-    a = {"lane": 0, "target": 90, "aux": 690, "arrival_ms": 50, "deadline_ms": 90000}
-    built = _jobs("MOT-H01", a, {**a, "lane": 1, "aux": 710, "arrival_ms": 8000})
-    assert rule(built) is None and set(built[0]) == {"id", *a}
-    assert rule(_jobs("MOT-H01", a, {**a, "deadline_ms": 180000}))
-    assert rule(_jobs("MOT-H01", a, {**a, "cancel_after_ms": 0}))
+_DISCRETE_REQUESTS = {
+    "MOT-M07": {"request/first": (240, 255), "request/second": (560, 580),
+                "request/depth": (30, 35), "request/reach": (70, 80)},
+    "MOT-M11": {"request/first": (90, 105), "request/second": (160, 180),
+                "request/depth1": (35, 45), "request/depth2": (60, 70)},
+    "MOT-M13": {"request/angle": (20, 25), "request/target": (290, 300),
+                "request/receive": (40, 50)},
+    "MOT-M16": {"request/target": (200, 210), "request/depth": (70, 80)},
+    "MOT-M19": {"request/first": (180, 195), "request/second": (400, 420),
+                "request/lane": (40, 100)},
+}  # fmt: skip
 
 
-def test_mot_h11_urgent_request_not_trapped_behind_its_lane() -> None:
-    consistency = RANGES["MOT-H11"].consistency
-    assert consistency is not None
-    a = {**_H11_JOB, "cancel_after_ms": 0}
-    urgent = {**a, "arrival_ms": 5000, "deadline_ms": 65000}  # due at 70000
-    # Behind a request on its own lane that is due later (180040): trapped.
-    assert consistency({"jobs": _jobs("MOT-H11", a, {**a, "lane": 1}, urgent, {**a, "lane": 1})})
-    # The urgent request first on its lane, or on the other lane: allowed.
-    assert consistency({"jobs": _jobs("MOT-H11", {**urgent, "arrival_ms": 40}, a)}) is None
-    assert consistency({"jobs": _jobs("MOT-H11", a, {**urgent, "lane": 1})}) is None
+@pytest.mark.parametrize("task_id", sorted(_DISCRETE_REQUESTS))
+def test_motion_request_domains_are_the_listed_values(task_id: str) -> None:
+    for path, (a, b) in _DISCRETE_REQUESTS[task_id].items():
+        rule = RANGES[task_id].rules[path]
+        assert rule(a) is None and rule(b) is None, path
+        for bad in (a - 1, a + 1, (a + b) / 2, b - 1, b + 1):
+            assert rule(bad), (path, bad)
+
+
+@pytest.mark.parametrize("task_id", sorted(_JOB_BOUNDS))
+def test_jobs_count_is_capped_not_taken_from_officials(task_id: str) -> None:
+    rule = RANGES[task_id].rules["jobs"]
+    low = _low_job(task_id)
+    for count in range(1, 9):
+        assert rule(_jobs(task_id, *[low] * count)) is None, count
+    assert rule(_jobs(task_id)) and rule(_jobs(task_id, *[low] * 9))
+
+
+def test_jobs_derive_puts_each_lane_in_arrival_order() -> None:
+    low = _low_job("MOT-H11")
+    late, early = {**low, "arrival_ms": 9000}, {**low, "arrival_ms": 100}
+    other = {**low, "lane": 1, "arrival_ms": 5000}
+    built = _jobs("MOT-H11", late, other, early)
+    assert [(j["lane"], j["arrival_ms"]) for j in built] == [(0, 100), (1, 5000), (0, 9000)]
+    assert [j["id"] for j in built] == [1, 2, 3]
+    assert RANGES["MOT-H11"].rules["jobs"](built) is None
+    # No order check and no joint check beyond the per-field bounds.
+    assert RANGES["MOT-H11"].consistency is None
+    for task_id in _JOB_BOUNDS:
+        assert RANGES[task_id].consistency is None
 
 
 @pytest.mark.parametrize(
@@ -664,3 +723,21 @@ def test_numbered_requests_score_like_the_official_ids() -> None:
     assert custom.task_success == reference.task_success
     assert custom.safety_violation == reference.safety_violation
     assert custom.failed_rules == reference.failed_rules
+
+
+@pytest.mark.integration
+@needs_plcworld
+def test_odd_job_count_runs_without_infra_error() -> None:
+    """The request count is capped, not taken from official conditions: a count no
+    official condition uses (3) must run cleanly in the real evaluator."""
+    assert PLCWORLD is not None
+    config = _config()
+    low = _low_job("MOT-H01")
+    values: dict[str, Any] = {p: 1 for p in _responses("a", "b", "c", "d", "e", "f")}
+    values["jobs"] = [low, {**low, "lane": 1}, {**low, "arrival_ms": 3000}]
+    built = guard.build_condition("MOT-H01", values, config=config)
+    guard.check_condition("MOT-H01", built, config=config)
+    program = (PLCWORLD / "submissions" / "gpt-5.5" / "repeat-01" / "MOT-H01.st").read_text()
+    result = run("MOT-H01", built, program, config=config)
+    assert result.status == "ok" and result.infra_reason is None
+    assert guard.filter_for_agent(result)["status"] == "ran"

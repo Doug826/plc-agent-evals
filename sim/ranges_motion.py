@@ -47,12 +47,18 @@ def _mot_e12_retract_only(scenario: Mapping[str, Any]) -> str | None:
 # request lane | 0 to 1", target, aux, arrival ms, deadline ms and, except MOT-H01,
 # cancel after ms); the PLCWorld authors' ranges file (15 Dec) maps them to jobs[]
 # (public key requests[]). Not stated: a request's id, its "record" field and how
-# many requests there are. Those are kept fixed (decision of 10 Dec, which the
-# authors also advise, including for the shape of the request list): derive numbers the
-# requests 1, 2, ... and sets record to null; the number of requests stays one of
-# the official shapes (2 or 4 requests), which no message names.
+# many requests there are. id and record are kept fixed (decision of 10 Dec, which the
+# authors also advise): derive numbers the requests 1, 2, ... and sets record to null.
+#
+# Number of requests: no stated domain (the prompts say only "For each independently
+# incoming request" and "All including future requests"; the authors' file gives no
+# length). The bounds below are not taken from any official condition: at least one
+# request, and at most _MAX_JOBS, the widest count checked to run without an
+# infrastructure error on every one of these tasks (15 Dec, real runs with counts
+# 1, 3, 5, 6 and 8). An open question for the authors.
 
-_JOB_LENGTHS = (2, 4)
+_MIN_JOBS = 1
+_MAX_JOBS = 8
 
 
 def _jobs(
@@ -75,7 +81,7 @@ def _jobs(
         fields["cancel_after_ms"] = number(0, 0, integer=True)
         fixed["record"] = None
     return (
-        request_list(fields, lengths=_JOB_LENGTHS, fixed=fixed),
+        request_list(fields, min_requests=_MIN_JOBS, max_requests=_MAX_JOBS, fixed=fixed),
         number_requests("jobs", fixed),
     )
 
@@ -103,27 +109,6 @@ _H09_JOBS, _H09_NUMBER = _jobs(
 _H11_JOBS, _H11_NUMBER = _jobs(
     target=(90, 180), aux=(700, 700), arrival=(40, 10000), deadline=(65000, 180000)
 )
-
-
-def _mot_h11_urgent_not_trapped(scenario: Mapping[str, Any]) -> str | None:
-    # The authors' note on MOT-H11 (15 Dec) asks for a manual check of urgent requests'
-    # timing, taking arrival and deadline together. Prompt: "assign the shared shuttle
-    # so that urgent requests are not trapped behind long tasks", with one request at a
-    # time per channel ("Request A", "Request B" inputs) and "The relative deadline per
-    # request is given by public due input". Requests on one lane are taken in list
-    # order, so a later request on the same lane that is due (arrival_ms + deadline_ms)
-    # before an earlier one would be trapped behind it whatever the PLC does.
-    # Conservative: only that is rejected.
-    due: dict[Any, float] = {}
-    for job in scenario["jobs"]:
-        lane, ends = job["lane"], job["arrival_ms"] + job["deadline_ms"]
-        if lane in due and ends < due[lane]:
-            return (
-                "jobs: a later request on the same lane cannot be due (arrival_ms + "
-                "deadline_ms) before an earlier one"
-            )
-        due[lane] = ends
-    return None
 
 
 def _mot_e14_swaying(scenario: Mapping[str, Any]) -> str | None:
@@ -296,7 +281,6 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/s4_1_response": number(0.7, 1),  # "s4 1 response | 0.7 to 1"
             "parameters/s4_2_response": number(0.85, 1),  # "s4 2 response | 0.85 to 1"
         },
-        consistency=_mot_h11_urgent_not_trapped,
         derive=_H11_NUMBER,
     ),
     # ---------------------------------------------------------------- MOT-M01
@@ -337,6 +321,10 @@ MOTION: dict[str, TaskRanges] = {
     # past_module_count is in every official condition with a different value and the
     # task has no default for it, so there is no defensible fixed value (same for
     # MOT-M11, M13, M16, M19).
+    # Request domains ("request domains / first | [240, 255]") are the listed values,
+    # not intervals: the authors' file keeps the motion backend's listed initial and
+    # request domains as discrete choices (source ids on each line; same for MOT-M11,
+    # M13, M16, M19, as initial/a and MOT-M19 request/lane already were).
     "MOT-M07": TaskRanges(
         rules={
             # prompt "operating ranges": "sensor mark range | [60, 90]"
@@ -348,13 +336,13 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/b_response": number(0.65, 1.15),
             "parameters/c_response": number(0.65, 1.15),
             # prompt "operating ranges": "request domains / depth | [30, 35]"
-            "request/depth": number(30, 35, integer=True),
+            "request/depth": number_in(30, 35),  # discrete (MOT-M07-022-2)
             # prompt "operating ranges": "request domains / first | [240, 255]"
-            "request/first": number(240, 255, integer=True),
+            "request/first": number_in(240, 255),  # discrete (MOT-M07-022-2)
             # prompt "operating ranges": "request domains / reach | [70, 80]"
-            "request/reach": number(70, 80, integer=True),
+            "request/reach": number_in(70, 80),  # discrete (MOT-M07-022-2)
             # prompt "operating ranges": "request domains / second | [560, 580]"
-            "request/second": number(560, 580, integer=True),
+            "request/second": number_in(560, 580),  # discrete (MOT-M07-022-2)
         },
     ),
     # ---------------------------------------------------------------- MOT-M11
@@ -374,13 +362,13 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/b_response": number(0.65, 1.15),
             "parameters/c_response": number(0.65, 1.15),
             # prompt "operating ranges": "request domains / depth1 | [35, 45]"
-            "request/depth1": number(35, 45, integer=True),
+            "request/depth1": number_in(35, 45),  # discrete (MOT-M11-022-2)
             # prompt "operating ranges": "request domains / depth2 | [60, 70]"
-            "request/depth2": number(60, 70, integer=True),
+            "request/depth2": number_in(60, 70),  # discrete (MOT-M11-022-2)
             # prompt "operating ranges": "request domains / first | [90, 105]"
-            "request/first": number(90, 105, integer=True),
+            "request/first": number_in(90, 105),  # discrete (MOT-M11-022-2)
             # prompt "operating ranges": "request domains / second | [160, 180]"
-            "request/second": number(160, 180, integer=True),
+            "request/second": number_in(160, 180),  # discrete (MOT-M11-022-2)
         },
     ),
     # ---------------------------------------------------------------- MOT-M13
@@ -400,11 +388,11 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/c_response": number(0.65, 1.15),
             "parameters/d_response": number(0.65, 1.15),
             # prompt "operating ranges": "request domains / angle | [20, 25]"
-            "request/angle": number(20, 25, integer=True),
+            "request/angle": number_in(20, 25),  # discrete (MOT-M13-024-2)
             # prompt "operating ranges": "request domains / receive | [40, 50]"
-            "request/receive": number(40, 50, integer=True),
+            "request/receive": number_in(40, 50),  # discrete (MOT-M13-024-2)
             # prompt "operating ranges": "request domains / target | [290, 300]"
-            "request/target": number(290, 300, integer=True),
+            "request/target": number_in(290, 300),  # discrete (MOT-M13-024-2)
         },
     ),
     # ---------------------------------------------------------------- MOT-M16
@@ -423,9 +411,9 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/a_response": number(0.65, 1.15),
             "parameters/b_response": number(0.65, 1.15),
             # prompt "operating ranges": "request domains / depth | [70, 80]"
-            "request/depth": number(70, 80, integer=True),
+            "request/depth": number_in(70, 80),  # discrete (MOT-M16-022-2)
             # prompt "operating ranges": "request domains / target | [200, 210]"
-            "request/target": number(200, 210, integer=True),
+            "request/target": number_in(200, 210),  # discrete (MOT-M16-022-2)
         },
     ),
     # ---------------------------------------------------------------- MOT-M19
@@ -442,12 +430,12 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/c_response": number(0.65, 1.15),
             "parameters/d_response": number(0.65, 1.15),
             # prompt "operating ranges": "request domains / first | [180, 195]"
-            "request/first": number(180, 195, integer=True),
+            "request/first": number_in(180, 195),  # discrete (MOT-M19-025-2)
             # prompt "operating ranges": "request domains / lane | [40, 100]"
             # prompt: "the base has two grooves Z=40 and 100", so a set, not an interval
             "request/lane": number_in(40, 100),
             # prompt "operating ranges": "request domains / second | [400, 420]"
-            "request/second": number(400, 420, integer=True),
+            "request/second": number_in(400, 420),  # discrete (MOT-M19-025-2)
         },
     ),
     # ---------------------------------------------------------------- MOT-M20

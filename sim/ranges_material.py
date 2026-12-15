@@ -134,7 +134,9 @@ MATERIAL: dict[str, TaskRanges] = {
             # prompt: "With rearming, Ready and Offer true, the receiver registers this
             # transaction and raises Ack after 0.25-0.60 s."
             "parameters/parent_parameters/accept_seconds": number(0.25, 0.60),
-            # prompt: "Ready becomes true no later than 2.0 s after Start."
+            # prompt: "Ready becomes true no later than 2.0 s after Start." Only the
+            # maximum is stated (the authors' file, MAT-E04-005-1, gives no minimum);
+            # 0 is the earliest "after Start" can be, not a stated bound.
             "parameters/parent_parameters/ready_seconds": number(0, 2.0),
             # prompt: "Offer OFF continuously for 0.12-1.5 s lowers Ack and rearms the
             # current transaction."
@@ -237,7 +239,7 @@ MATERIAL: dict[str, TaskRanges] = {
             "parameters/inspect_s": number(1.5, 5),
             "parameters/insert_arrivals": FixedAtDefault(),
             # prompt: "The initial insertion of main body 2/5 (public permutation 1/4)";
-            # the list holds the main-body numbers (authors, MAT-H05-029-1).
+            # the authors' file allows exactly [2, 5] or [1, 4] (MAT-H05-029-1).
             "parameters/rejects": number_in([2, 5], [1, 4]),
             # prompt: "leaving a seating gap of 8 or 12 mm"; condition file uses m.
             "parameters/seat_gap": number_in(0.008, 0.012),
@@ -283,7 +285,10 @@ MATERIAL: dict[str, TaskRanges] = {
             # prompt: "External acceptance preparation is 0.5/5/38 seconds"
             "parameters/exit_delay": number_in(0.5, 5, 38),
             # prompt: "The three roll targets are 800/1000/700 mm, with the published
-            # permutations."; condition file uses m.
+            # permutations."; condition file uses m. The prompt lists no permutations
+            # and states no order constraint (only "The order of A preparation and B
+            # trim is free."), so any order is allowed; MAT-H07-009-2 asks for the
+            # published order constraints to be checked: a question for the authors.
             "parameters/lengths": numbers_reordered([0.8, 1.0, 0.7]),
             # prompt: "origin_b=200 (or 150) mm"; condition file uses m.
             "parameters/origin_b": number_in(0.2, 0.15),
