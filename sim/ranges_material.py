@@ -4,9 +4,12 @@ Every bound cites its line in evaluator/tasks/material/<tier>/<TASK>/st-generati
 (public_spec.json says the same). Bounds were never set from official condition values.
 Units are converted to the condition file's units where they differ (noted inline).
 
-A field that varies between official conditions but has no stated range is left out
-of the rules and listed in MATERIAL_UNRESOLVED (and the "UNRESOLVED" comment of its
-entry), so the guard fails closed on that task until Doug decides.
+A field that varies between official conditions but has no stated range is kept
+fixed (decision of 10 Dec; the PLCWorld authors' ranges file of 15 Dec lists these as
+"review" fields, keep fixed): at the task's own default, as a FixedAtDefault rule or a
+derive hook. Where the task has no default for it, the field is left out of the rules
+and listed in MATERIAL_UNRESOLVED (and the "UNRESOLVED" comment of its entry), so the
+guard fails closed on that task until Doug decides.
 
 Many fields are absent from some official conditions (the task's default applies).
 The agent always sets them explicitly; the range is the prompt's either way.
@@ -18,18 +21,18 @@ from collections.abc import Mapping
 from typing import Any
 
 from sim.range_rules import (
+    FixedAtDefault,
     TaskRanges,
     add_start_pulse,
     checked_by_consistency,
     each,
-    fixed_request_from_start_scan,
     number,
     number_in,
     numbers_reordered,
     one_of,
     permutation_of,
-    pulse_at_start_scan,
     request_stimulus,
+    start_scan_kept_at,
     words,
 )
 
@@ -37,16 +40,21 @@ BOOL = one_of(True, False)
 
 # ---------- consistency checks ----------
 
-# MAT-E02 / MAT-E08: "D10 | One product; D10=1", so the stimulus follows from
-# parameters/start_scan alone (as in MAT-E01).
-_one_product_agrees, _one_product_stimulus = fixed_request_from_start_scan({"D10": 1})
+# MAT-E02 / MAT-E08: "D10 | One product; D10=1", so the whole stimulus is fixed: the
+# Start pulse and parameters/start_scan (metadata only) are kept at the task's own
+# default Start scan, 3 (as MAT-E01). MAT-E03 sets its request word, same Start.
+_one_product_start, _one_product_stimulus = start_scan_kept_at(3, request={"D10": 1})
+_e03_start, _e03_stimulus = start_scan_kept_at(3)
 
 
 def _mat_h02_first_before_second(scenario: Mapping[str, Any]) -> str | None:
     # prompt: "First/second arrival is within the public execution condition range 0-35 s."
     # The first arrival of an order cannot come after its second.
     for name in ("orders_a", "orders_b"):
-        first, second = scenario["parameters"][name]
+        orders = scenario["parameters"].get(name)  # optional in official conditions
+        if orders is None:
+            continue
+        first, second = orders
         if first > second:
             return f"parameters/{name}: the first arrival must not be after the second"
     return None
@@ -92,32 +100,33 @@ def _mat_h09_stock(scenario: Mapping[str, Any]) -> str | None:
 
 MATERIAL: dict[str, TaskRanges] = {
     # ---------------------------------------------------------------- MAT-E02
-    # UNRESOLVED: parameters/start_scan. The prompt gives no start time; nearby it says
-    # only "The evaluation window lasts 1600 scans" and "Complete by scan 1550".
-    # (MAT-E01 uses a 1-100 placeholder for the same field.)
+    # Start time: the prompt gives none (only "The evaluation window lasts 1600 scans"
+    # and "Complete by scan 1550"); authors' review field, kept fixed (see MAT-E01).
     "MAT-E02": TaskRanges(
         rules={
             # prompt: "The opening/release response is 0.10-0.20 s."
             "parameters/grip_seconds": number(0.10, 0.20),
-            # prompt: "D10 | One product; D10=1." Follows from start_scan.
+            "parameters/start_scan": checked_by_consistency,  # metadata, kept fixed
+            # prompt: "D10 | One product; D10=1." (io.D10) Fixed, with the Start pulse.
             "stimulus": checked_by_consistency,
         },
-        consistency=_one_product_agrees,
+        consistency=_one_product_start,
         derive=_one_product_stimulus,
     ),
     # ---------------------------------------------------------------- MAT-E03
-    # UNRESOLVED: parameters/start_scan (no start time in the prompt; see MAT-E02).
+    # Start time kept fixed as MAT-E02 (no start time in the prompt).
     "MAT-E03": TaskRanges(
         rules={
             # prompt: "The three release responses are 0.08-0.22 s."
             "parameters/parent_parameters/grip_seconds": number(0.08, 0.22),
+            "parameters/start_scan": checked_by_consistency,  # metadata, kept fixed
             # prompt: "D10 | Selection bit mask, bits 0-2; nonempty subset of P1/P2/P3."
-            # Bits 0-2, nonempty: 1 to 7. Agent sets [{"scan": 0, "set": {"D10": n}}];
-            # the Start pulse at parameters/start_scan is added by derive.
-            "stimulus": request_stimulus(words(D10=number(1, 7, integer=True)), start=None),
+            # Bits 0-2, nonempty: 1 to 7 (MAT-E03-004-1). Agent sets
+            # [{"scan": 0, "set": {"D10": n}}]; derive adds the fixed Start pulse.
+            "stimulus": request_stimulus(words(D10=number(1, 7, integer=True)), start=3),
         },
-        consistency=pulse_at_start_scan,
-        derive=add_start_pulse(None),
+        consistency=_e03_start,
+        derive=_e03_stimulus,
     ),
     # ---------------------------------------------------------------- MAT-E04
     "MAT-E04": TaskRanges(
@@ -135,20 +144,23 @@ MATERIAL: dict[str, TaskRanges] = {
         },
     ),
     # ---------------------------------------------------------------- MAT-E08
-    # UNRESOLVED:
-    # - parameters/start_scan: no start time in the prompt (see MAT-E02).
-    # - parameters/parent_parameters/partial_entry: not mentioned in the prompt.
-    # - parameters/parent_parameters/return_one: prompt says only "There is no extra
-    #   supply, return motion or separate receiving conveyor." (which may mean false
-    #   only; Doug to decide).
+    # Kept fixed (no stated range):
+    # - Start time: as MAT-E02.
+    # - parameters/parent_parameters/partial_entry and return_one: not in the prompt's
+    #   ranges (unlisted in the authors' file, so kept fixed); the prompt says "There is
+    #   no extra supply, return motion or separate receiving conveyor." Both stay at
+    #   the task's default, off; an explicit false is the same condition.
     "MAT-E08": TaskRanges(
         rules={
             # prompt: "feed ON moves forward at 300-500 mm/s"; condition file uses m/s.
             "parameters/parent_parameters/belt_speed": number(0.3, 0.5),
-            # prompt: "D10 | One product; D10=1; no quantity selection." From start_scan.
+            "parameters/parent_parameters/partial_entry": FixedAtDefault(False),
+            "parameters/parent_parameters/return_one": FixedAtDefault(False),
+            "parameters/start_scan": checked_by_consistency,  # metadata, kept fixed
+            # prompt: "D10 | One product; D10=1; no quantity selection." Fixed.
             "stimulus": checked_by_consistency,
         },
-        consistency=_one_product_agrees,
+        consistency=_one_product_start,
         derive=_one_product_stimulus,
     ),
     # ---------------------------------------------------------------- MAT-E10
@@ -163,7 +175,9 @@ MATERIAL: dict[str, TaskRanges] = {
         },
     ),
     # ---------------------------------------------------------------- MAT-H01
-    # UNRESOLVED (the prompt states no ranges for any of these):
+    # UNRESOLVED (the prompt states no ranges for any of these; the authors' 15 Dec file
+    # extracts no ranges for this task and lists them as review fields, so nothing is
+    # left for C to vary: kept unresolved on 15 Dec):
     # - parameters/a_feed_speed, parameters/b_feed_speed: no feed speeds given.
     # - parameters/a_release_s: no release/arrival time given.
     # - parameters/exit_ready_s: no downstream delay given.
@@ -174,14 +188,16 @@ MATERIAL: dict[str, TaskRanges] = {
     #   not a range of cut depths.
     "MAT-H01": TaskRanges(rules={}),
     # ---------------------------------------------------------------- MAT-H02
-    # UNRESOLVED: parameters/box_arrivals. Prompt: "box_feed level supplies the next
-    # arriving box to the workstation at X=2.25"; no arrival times are given.
+    # Kept fixed at the task's default: parameters/box_arrivals. Prompt: "box_feed level
+    # supplies the next arriving box to the workstation at X=2.25"; no arrival times
+    # are given (authors' review field).
     # Note: exit_a/exit_b are read as the kit exits ("After an external acquisition
     # delay of 1-9 s, received turns on") and box_exit_delay as "Exit delay 1-18 s".
     "MAT-H02": TaskRanges(
         rules={
             # prompt: "Supply FIFO arrival interval 0.7-2 s."
             "parameters/arrival_pitch": number(0.7, 2),
+            "parameters/box_arrivals": FixedAtDefault(),
             # prompt: "Exit delay 1-18 s." (box exit; see note above)
             "parameters/box_exit_delay": number(1, 18),
             # prompt: "Dock rising edge+target for position selection, speed 0.30-0.55 m/s."
@@ -204,12 +220,9 @@ MATERIAL: dict[str, TaskRanges] = {
         consistency=_mat_h02_first_before_second,
     ),
     # ---------------------------------------------------------------- MAT-H05
-    # UNRESOLVED:
-    # - parameters/insert_arrivals: prompt says only "Main body/insert supply is at
-    #   different individual slots·arrival times."; no times given.
-    # - parameters/rejects: prompt says "The initial insertion of main body 2/5 (public
-    #   permutation 1/4) is a provided process response leaving a seating gap"; how
-    #   that maps to list values (IDs or 0-based positions) is not stated.
+    # Kept fixed at the task's default: parameters/insert_arrivals. Prompt says only
+    # "Main body/insert supply is at different individual slots·arrival times."; no
+    # times given (authors' review field).
     "MAT-H05": TaskRanges(
         rules={
             # prompt: "External .5-5 s·ack_exit."
@@ -222,14 +235,18 @@ MATERIAL: dict[str, TaskRanges] = {
             "parameters/rework_speed": number(0.25, 0.55),
             # prompt: "requests a local inspection 1.5-5 s"
             "parameters/inspect_s": number(1.5, 5),
+            "parameters/insert_arrivals": FixedAtDefault(),
+            # prompt: "The initial insertion of main body 2/5 (public permutation 1/4)";
+            # the list holds the main-body numbers (authors, MAT-H05-029-1).
+            "parameters/rejects": number_in([2, 5], [1, 4]),
             # prompt: "leaving a seating gap of 8 or 12 mm"; condition file uses m.
             "parameters/seat_gap": number_in(0.008, 0.012),
         },
     ),
     # ---------------------------------------------------------------- MAT-H06
-    # UNRESOLVED: parameters/splice_axis_speed. The prompt gives no speed for the
-    # spare carriage / splice axes ("spare_advance level moves the spare carriage to
-    # Z=-1.35->0 m").
+    # Kept fixed at the task's default: parameters/splice_axis_speed. The prompt gives
+    # no speed for the spare carriage / splice axes ("spare_advance level moves the
+    # spare carriage to Z=-1.35->0 m"); authors' review field.
     "MAT-H06": TaskRanges(
         rules={
             # prompt: "A total of 5 supply batches ... arrive at 0/3/6/9/12 or
@@ -247,18 +264,21 @@ MATERIAL: dict[str, TaskRanges] = {
             "parameters/pull_speed": number(0.10, 0.16),
             # prompt: "spare_available is the arrival of the spare reel (0-45 s)."
             "parameters/spare_arrival": number(0, 45),
+            "parameters/splice_axis_speed": FixedAtDefault(),
         },
     ),
     # ---------------------------------------------------------------- MAT-H07
-    # UNRESOLVED: parameters/core_arrivals. Prompt says "All three cores are physically
-    # present at their supply positions from the start" and "The cores start at
-    # Z=1.0/1.18/1.36 m"; no arrival times are given.
+    # Kept fixed at the task's default: parameters/core_arrivals. Prompt says "All three
+    # cores are physically present at their supply positions from the start" and "The
+    # cores start at Z=1.0/1.18/1.36 m"; no arrival times are given (authors' review
+    # field).
     "MAT-H07": TaskRanges(
         rules={
             # prompt: "Each leading-end request t=0/1.5 s (delay 5 s)". Read as B at
             # 1.5 s, or 5 s when delayed (Doug to check this reading).
             "parameters/b_arrival": number_in(1.5, 5),
             # prompt: "core_feed speed is 120..300 mm/s"; condition file uses m/s.
+            "parameters/core_arrivals": FixedAtDefault(),
             "parameters/core_speed": number(0.12, 0.3),
             # prompt: "External acceptance preparation is 0.5/5/38 seconds"
             "parameters/exit_delay": number_in(0.5, 5, 38),
@@ -371,9 +391,10 @@ MATERIAL: dict[str, TaskRanges] = {
     # ---------------------------------------------------------------- MAT-M15
     # UNRESOLVED: stimulus. Its D10 is stated ("Requested count is 2 or 3"), but the
     # Start pulse scan varies between official conditions and the prompt gives no
-    # start time (only "The evaluation window lasts 7000 scans"). When decided, a rule
-    # could be request_stimulus(words(D10=one_of(2, 3)), start=None) plus a range check
-    # on the pulse scan.
+    # start time (only "The evaluation window lasts 7000 scans"). The authors list it
+    # as a review field (keep fixed), but unlike MAT-E01..E08 the task has no default
+    # Start scan, so there is no defensible fixed value. When decided, the rule is
+    # request_stimulus(words(D10=one_of(2, 3)), start=<the chosen scan>).
     "MAT-M15": TaskRanges(
         rules={
             # prompt: "feed ON admits and advances one product at a time at 300-500
@@ -424,13 +445,6 @@ MATERIAL: dict[str, TaskRanges] = {
 }
 
 MATERIAL_UNRESOLVED: dict[str, list[str]] = {
-    "MAT-E02": ["parameters/start_scan"],
-    "MAT-E03": ["parameters/start_scan"],
-    "MAT-E08": [
-        "parameters/start_scan",
-        "parameters/parent_parameters/partial_entry",
-        "parameters/parent_parameters/return_one",
-    ],
     "MAT-H01": [
         "parameters/a_feed_speed",
         "parameters/a_release_s",
@@ -442,9 +456,5 @@ MATERIAL_UNRESOLVED: dict[str, list[str]] = {
         "parameters/exit_ready_s",
         "parameters/probe_speed",
     ],
-    "MAT-H02": ["parameters/box_arrivals"],
-    "MAT-H05": ["parameters/insert_arrivals", "parameters/rejects"],
-    "MAT-H06": ["parameters/splice_axis_speed"],
-    "MAT-H07": ["parameters/core_arrivals"],
     "MAT-M15": ["stimulus"],
 }

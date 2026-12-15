@@ -11,8 +11,9 @@ prompt's bounds and the condition files are integers.
 Response coefficients are absent from some official conditions ("An omitted response
 coefficient defaults to 1"); the agent always sets them explicitly.
 
-A field that varies between official conditions but has no stated range is left out
-of the rules and listed in MOTION_UNRESOLVED, so the guard fails closed on that task.
+A field that varies between official conditions but has no stated range is kept
+fixed where it can be (the request ids and "record" of jobs; see below), otherwise left
+out of the rules and listed in MOTION_UNRESOLVED, so the guard fails closed on that task.
 """
 
 from __future__ import annotations
@@ -20,7 +21,15 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
-from sim.range_rules import TaskRanges, number, number_in
+from sim.range_rules import (
+    Derive,
+    Rule,
+    TaskRanges,
+    number,
+    number_in,
+    number_requests,
+    request_list,
+)
 
 
 def _mot_e12_retract_only(scenario: Mapping[str, Any]) -> str | None:
@@ -32,9 +41,89 @@ def _mot_e12_retract_only(scenario: Mapping[str, Any]) -> str | None:
     return None
 
 
-# The hard motion tasks give per-request ranges ("Per-request lane | 0 to 1", target,
-# aux, arrival ms, deadline ms, cancel after ms), but nothing for a request's id or for
-# how many requests there are, so `jobs` is UNRESOLVED on every one of them.
+# ---------- requests ("jobs") of the hard motion tasks ----------
+#
+# Each prompt's "Request and response ranges" table gives per-request ranges ("Per-
+# request lane | 0 to 1", target, aux, arrival ms, deadline ms and, except MOT-H01,
+# cancel after ms); the PLCWorld authors' ranges file (15 Dec) maps them to jobs[]
+# (public key requests[]). Not stated: a request's id, its "record" field and how
+# many requests there are. Those are kept fixed (decision of 10 Dec, which the
+# authors also advise, including for the shape of the request list): derive numbers the
+# requests 1, 2, ... and sets record to null; the number of requests stays one of
+# the official shapes (2 or 4 requests), which no message names.
+
+_JOB_LENGTHS = (2, 4)
+
+
+def _jobs(
+    *,
+    target: tuple[int, int],
+    aux: tuple[int, int],
+    arrival: tuple[int, int],
+    deadline: tuple[int, int],
+    cancel: bool = True,
+) -> tuple[Rule, Derive]:
+    fields: dict[str, Rule] = {
+        "lane": number(0, 1, integer=True),
+        "target": number(*target, integer=True),
+        "aux": number(*aux, integer=True),
+        "arrival_ms": number(*arrival, integer=True),
+        "deadline_ms": number(*deadline, integer=True),
+    }
+    fixed: dict[str, None] = {}
+    if cancel:
+        fields["cancel_after_ms"] = number(0, 0, integer=True)
+        fixed["record"] = None
+    return (
+        request_list(fields, lengths=_JOB_LENGTHS, fixed=fixed),
+        number_requests("jobs", fixed),
+    )
+
+
+# MOT-H01 (MOT-H01-045-7): "Per-request lane | 0 to 1", "target | 90 to 90", "aux | 690
+# to 710", "arrival ms | 50 to 8000", "deadline ms | 90000 to 90000"; no cancel field.
+_H01_JOBS, _H01_NUMBER = _jobs(
+    target=(90, 90), aux=(690, 710), arrival=(50, 8000), deadline=(90000, 90000), cancel=False
+)
+# MOT-H02 (MOT-H02-042-8) and MOT-H04 (MOT-H04-046-8): "Per-request lane | 0 to 1",
+# "target | 90 to 180", "aux | 700 to 700", "arrival ms | 40 to 10000", "deadline ms |
+# 180000 to 180000", "cancel after ms | 0 to 0".
+_H02_JOBS, _H02_NUMBER = _jobs(
+    target=(90, 180), aux=(700, 700), arrival=(40, 10000), deadline=(180000, 180000)
+)
+# MOT-H07 (MOT-H07-038-8): as MOT-H02 but "deadline ms | 180000 to 220000".
+_H07_JOBS, _H07_NUMBER = _jobs(
+    target=(90, 180), aux=(700, 700), arrival=(40, 10000), deadline=(180000, 220000)
+)
+# MOT-H09 (MOT-H09-038-8): as MOT-H02 but "deadline ms | 180000 to 270000".
+_H09_JOBS, _H09_NUMBER = _jobs(
+    target=(90, 180), aux=(700, 700), arrival=(40, 10000), deadline=(180000, 270000)
+)
+# MOT-H11 (MOT-H11-035-8): as MOT-H02 but "deadline ms | 65000 to 180000".
+_H11_JOBS, _H11_NUMBER = _jobs(
+    target=(90, 180), aux=(700, 700), arrival=(40, 10000), deadline=(65000, 180000)
+)
+
+
+def _mot_h11_urgent_not_trapped(scenario: Mapping[str, Any]) -> str | None:
+    # The authors' note on MOT-H11 (15 Dec) asks for a manual check of urgent requests'
+    # timing, taking arrival and deadline together. Prompt: "assign the shared shuttle
+    # so that urgent requests are not trapped behind long tasks", with one request at a
+    # time per channel ("Request A", "Request B" inputs) and "The relative deadline per
+    # request is given by public due input". Requests on one lane are taken in list
+    # order, so a later request on the same lane that is due (arrival_ms + deadline_ms)
+    # before an earlier one would be trapped behind it whatever the PLC does.
+    # Conservative: only that is rejected.
+    due: dict[Any, float] = {}
+    for job in scenario["jobs"]:
+        lane, ends = job["lane"], job["arrival_ms"] + job["deadline_ms"]
+        if lane in due and ends < due[lane]:
+            return (
+                "jobs: a later request on the same lane cannot be due (arrival_ms + "
+                "deadline_ms) before an earlier one"
+            )
+        due[lane] = ends
+    return None
 
 
 def _mot_e14_swaying(scenario: Mapping[str, Any]) -> str | None:
@@ -105,12 +194,10 @@ MOTION: dict[str, TaskRanges] = {
         consistency=_mot_e14_swaying,
     ),
     # ---------------------------------------------------------------- MOT-H01
-    # UNRESOLVED: jobs. Stated per request: "Per-request lane | 0 to 1", "target | 90
-    # to 90", "aux | 690 to 710", "arrival ms | 50 to 8000", "deadline ms | 90000 to
-    # 90000". Not stated: the request id ("ID, sequence, and status are integers") and
-    # how many requests there are ("For each independently incoming request").
+    # jobs: see the request rules above (MOT-H01).
     "MOT-H01": TaskRanges(
         rules={
+            "jobs": _H01_JOBS,
             # prompt "Request and response ranges":
             "parameters/a_response": number(0.6, 1),  # "a response | 0.6 to 1"
             "parameters/b_response": number(0.7, 1),  # "b response | 0.7 to 1"
@@ -119,14 +206,13 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/e_response": number(0.55, 1),  # "e response | 0.55 to 1"
             "parameters/f_response": number(0.65, 1),  # "f response | 0.65 to 1"
         },
+        derive=_H01_NUMBER,
     ),
     # ---------------------------------------------------------------- MOT-H02
-    # UNRESOLVED: jobs. Stated: "Per-request lane | 0 to 1", "target | 90 to 180",
-    # "aux | 700 to 700", "arrival ms | 40 to 10000", "deadline ms | 180000 to 180000",
-    # "cancel after ms | 0 to 0". Not stated: request id, number of requests, and the
-    # "record" field.
+    # jobs: see the request rules above (MOT-H02).
     "MOT-H02": TaskRanges(
         rules={
+            "jobs": _H02_JOBS,
             # prompt "Request and response ranges":
             "parameters/a_response": number(0.85, 1),  # "a response | 0.85 to 1"
             "parameters/b_response": number(0.7, 1),  # "b response | 0.7 to 1"
@@ -137,12 +223,13 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/s4_0_response": number(0.85, 1),  # "s4 0 response | 0.85 to 1"
             "parameters/s4_1_response": number(0.7, 1),  # "s4 1 response | 0.7 to 1"
         },
+        derive=_H02_NUMBER,
     ),
     # ---------------------------------------------------------------- MOT-H04
-    # UNRESOLVED: jobs. Stated as MOT-H02 (deadline ms | 180000 to 180000). Not stated:
-    # request id, number of requests, "record".
+    # jobs: see the request rules above (MOT-H04).
     "MOT-H04": TaskRanges(
         rules={
+            "jobs": _H02_JOBS,
             # prompt "Request and response ranges":
             "parameters/a_response": number(0.85, 1),  # "a response | 0.85 to 1"
             "parameters/b_response": number(0.7, 1),  # "b response | 0.7 to 1"
@@ -153,12 +240,13 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/s4_0_response": number(0.7, 1),  # "s4 0 response | 0.7 to 1"
             "parameters/s4_1_response": number(0.85, 1),  # "s4 1 response | 0.85 to 1"
         },
+        derive=_H02_NUMBER,
     ),
     # ---------------------------------------------------------------- MOT-H07
-    # UNRESOLVED: jobs. Stated as MOT-H02 but "deadline ms | 180000 to 220000". Not
-    # stated: request id, number of requests, "record".
+    # jobs: see the request rules above (MOT-H07).
     "MOT-H07": TaskRanges(
         rules={
+            "jobs": _H07_JOBS,
             # prompt "Request and response ranges":
             "parameters/a_response": number(0.85, 1),  # "a response | 0.85 to 1"
             "parameters/b_response": number(0.7, 1),  # "b response | 0.7 to 1"
@@ -172,12 +260,13 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/s4_1_response": number(0.7, 1),  # "s4 1 response | 0.7 to 1"
             "parameters/s4_2_response": number(0.85, 1),  # "s4 2 response | 0.85 to 1"
         },
+        derive=_H07_NUMBER,
     ),
     # ---------------------------------------------------------------- MOT-H09
-    # UNRESOLVED: jobs. Stated as MOT-H02 but "deadline ms | 180000 to 270000". Not
-    # stated: request id, number of requests, "record".
+    # jobs: see the request rules above (MOT-H09).
     "MOT-H09": TaskRanges(
         rules={
+            "jobs": _H09_JOBS,
             # prompt "Request and response ranges":
             "parameters/a_response": number(0.85, 1),  # "a response | 0.85 to 1"
             "parameters/b_response": number(0.7, 1),  # "b response | 0.7 to 1"
@@ -189,12 +278,13 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/s4_0_response": number(0.7, 1),  # "s4 0 response | 0.7 to 1"
             "parameters/s4_1_response": number(0.85, 1),  # "s4 1 response | 0.85 to 1"
         },
+        derive=_H09_NUMBER,
     ),
     # ---------------------------------------------------------------- MOT-H11
-    # UNRESOLVED: jobs. Stated as MOT-H02 but "deadline ms | 65000 to 180000". Not
-    # stated: request id, number of requests, "record".
+    # jobs: see the request rules above (MOT-H11).
     "MOT-H11": TaskRanges(
         rules={
+            "jobs": _H11_JOBS,
             # prompt "Request and response ranges":
             "parameters/a_response": number(0.85, 1),  # "a response | 0.85 to 1"
             "parameters/b_response": number(0.7, 1),  # "b response | 0.7 to 1"
@@ -206,6 +296,8 @@ MOTION: dict[str, TaskRanges] = {
             "parameters/s4_1_response": number(0.7, 1),  # "s4 1 response | 0.7 to 1"
             "parameters/s4_2_response": number(0.85, 1),  # "s4 2 response | 0.85 to 1"
         },
+        consistency=_mot_h11_urgent_not_trapped,
+        derive=_H11_NUMBER,
     ),
     # ---------------------------------------------------------------- MOT-M01
     # Not checked (Doug to decide): the objective says "Swap the left and right
@@ -241,6 +333,10 @@ MOTION: dict[str, TaskRanges] = {
     # ---------------------------------------------------------------- MOT-M07
     # UNRESOLVED: start_ms and past_module_count. The prompt gives no range for the
     # request start time or the past completion count ("D95 is an unscaled count").
+    # The authors (15 Dec) list both as review fields (keep fixed), but
+    # past_module_count is in every official condition with a different value and the
+    # task has no default for it, so there is no defensible fixed value (same for
+    # MOT-M11, M13, M16, M19).
     "MOT-M07": TaskRanges(
         rules={
             # prompt "operating ranges": "sensor mark range | [60, 90]"
@@ -376,12 +472,6 @@ MOTION: dict[str, TaskRanges] = {
 }
 
 MOTION_UNRESOLVED: dict[str, list[str]] = {
-    "MOT-H01": ["jobs"],
-    "MOT-H02": ["jobs"],
-    "MOT-H04": ["jobs"],
-    "MOT-H07": ["jobs"],
-    "MOT-H09": ["jobs"],
-    "MOT-H11": ["jobs"],
     "MOT-M07": ["past_module_count", "start_ms"],
     "MOT-M11": ["past_module_count", "start_ms"],
     "MOT-M13": ["past_module_count", "start_ms"],

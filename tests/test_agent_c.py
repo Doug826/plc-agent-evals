@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -42,13 +43,47 @@ from agent.core import (
 )
 from agent.prompt import assemble
 from agent.public_inputs import load_public_task
+from sim.range_rules import TaskRanges, checked_by_consistency, number, start_pulse
 from sim.ranges import RANGES, UNRESOLVED
 
 GRIP = "parameters/parent_parameters/grip_seconds"
 START = "parameters/start_scan"
 IN_RANGE = {GRIP: 0.15, START: 5}
 OUT_OF_RANGE = {GRIP: 0.5, START: 5}
-UNRESOLVED_TASK = "MAT-E02"
+UNRESOLVED_TASK = "MAT-M15"
+
+
+def _test_start_agrees(scenario: Mapping[str, Any]) -> str | None:
+    start = scenario["parameters"]["start_scan"]
+    if scenario["stimulus"] != [{"scan": 0, "set": {"D10": 1}}, *start_pulse(start)]:
+        return "stimulus must agree with parameters/start_scan"
+    return None
+
+
+def _test_stimulus(scenario: dict[str, Any]) -> None:
+    start = scenario["parameters"]["start_scan"]
+    scenario["stimulus"] = [{"scan": 0, "set": {"D10": 1}}, *start_pulse(start)]
+
+
+# Test-only ranges for MAT-E01 with two settable fields, one feeding a derive hook (the
+# real MAT-E01 now keeps its Start scan fixed, leaving one settable field). These tests
+# are about the simulate tool, not about MAT-E01's real ranges (tests/test_guard.py).
+_TEST_E01 = TaskRanges(
+    rules={
+        GRIP: number(0.10, 0.20),
+        START: number(1, 100, integer=True),
+        "stimulus": checked_by_consistency,
+    },
+    consistency=_test_start_agrees,
+    derive=_test_stimulus,
+)
+
+
+@pytest.fixture(autouse=True)
+def _two_field_mat_e01(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if request.node.get_closest_marker("integration") is None:  # real tasks use real ranges
+        monkeypatch.setitem(RANGES, "MAT-E01", _TEST_E01)
+
 
 # Things that sit in official scenarios or grader-side results only.
 SECRET_ID = "official_case_SECRET_ID"
@@ -496,10 +531,12 @@ def test_real_variant_c_simulates_mat_e01() -> None:
     assert PLCWORLD is not None
     program = (FIXTURES / "mat_e01_program.st").read_text()
 
+    real = {GRIP: 0.15}  # the real MAT-E01 ranges: the Start scan is kept fixed
+
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if not _sim_returns(messages):
-            return _simulate(IN_RANGE, program)
-        return _final(info, [json.dumps(IN_RANGE)], program)
+            return _simulate(real, program)
+        return _final(info, [json.dumps(real)], program)
 
     record, messages = run_agent(
         "C", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS, plcworld_dir=PLCWORLD

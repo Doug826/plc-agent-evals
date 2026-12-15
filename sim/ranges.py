@@ -4,7 +4,9 @@ A rule takes a value and returns None if allowed, or a short message. Messages a
 shown to the agent, so they may only say what the public prompt already says.
 
 Paths are scenario keys joined with "/". A list is one value. A field with no rule
-is fixed: it must equal the value every official condition shares.
+is fixed: it must equal the value every official condition shares. A field with no
+stated range whose official values differ is kept at the task's own default
+(FixedAtDefault, or a derive hook), or listed in UNRESOLVED if it has none.
 
 The rule helpers live in sim/range_rules.py. MAT-E01 and MOT-E03 are here; the other
 dev tasks are in sim/ranges_material.py and sim/ranges_motion.py, merged below.
@@ -24,6 +26,7 @@ from sim.range_rules import (
     number,
     one_of,
     permutation_of,
+    start_scan_kept_at,
 )
 from sim.ranges_material import MATERIAL, MATERIAL_UNRESOLVED
 from sim.ranges_motion import MOTION, MOTION_UNRESOLVED
@@ -41,29 +44,10 @@ __all__ = [
 ]
 
 
-def _mat_e01_start_agrees(scenario: Mapping[str, Any]) -> str | None:
-    # The scenario states the start scan twice (parameter and stimulus).
-    start = scenario["parameters"]["start_scan"]
-    expected = [
-        {"scan": 0, "set": {"D10": 1}},
-        {"scan": start, "set": {"X10": 1}},
-        {"scan": start + 1, "set": {"X10": 0}},
-    ]
-    if scenario["stimulus"] != expected:
-        return (
-            "stimulus must set D10=1 at scan 0, then X10=1 at parameters/start_scan "
-            "and X10=0 one scan later"
-        )
-    return None
-
-
-def _mat_e01_stimulus(scenario: dict[str, Any]) -> None:
-    start = scenario["parameters"]["start_scan"]
-    scenario["stimulus"] = [
-        {"scan": 0, "set": {"D10": 1}},
-        {"scan": start, "set": {"X10": 1}},
-        {"scan": start + 1, "set": {"X10": 0}},
-    ]
+# MAT-E01: the prompt states "X10 | Start request; one rising edge." and no start time.
+# The Start pulse and the metadata field parameters/start_scan are kept at the task's
+# own default Start scan (its calibration start_scan), never set by the agent.
+_mat_e01_start, _mat_e01_stimulus = start_scan_kept_at(3, request={"D10": 1})
 
 
 # MOT-E03's prompt: the axis "is already moving in the disclosed direction and speed",
@@ -103,20 +87,24 @@ RANGES: dict[str, TaskRanges] = {
     "MAT-E01": TaskRanges(
         rules={
             "parameters/parent_parameters/grip_seconds": number(0.10, 0.20),
-            # The prompt gives no range for the start time: 1 to 100 is a placeholder.
-            "parameters/start_scan": number(1, 100, integer=True),
+            # Start time: no stated range (PLCWorld authors, 15 Dec: a review field,
+            # keep fixed; start_scan is metadata only). Both are derived, not settable.
+            "parameters/start_scan": checked_by_consistency,
+            # prompt: "D10 | One product; D10=1" (io.D10), then the Start pulse.
             "stimulus": checked_by_consistency,
         },
-        consistency=_mat_e01_start_agrees,
+        consistency=_mat_e01_start,
         derive=_mat_e01_stimulus,
     ),
 }
 RANGES.update(MATERIAL)
 RANGES.update(MOTION)
 
-# Fields that vary between a task's official conditions but whose range the public
-# prompt does not state: {task_id: [paths]}. Variant C must not offer these tasks
-# until Doug decides each field.
+# Fields that vary between a task's official conditions, whose range the public
+# prompt does not state, and that cannot be kept fixed at a defensible value
+# (decision of 10 Dec: fields with no stated range stay fixed, at the value all
+# official conditions share or at the task's own default): {task_id: [paths]}.
+# Variant C must not offer these tasks until Doug decides each field.
 UNRESOLVED: dict[str, list[str]] = {**MATERIAL_UNRESOLVED, **MOTION_UNRESOLVED}
 
 
@@ -126,7 +114,7 @@ def _not_available(scenario: Mapping[str, Any]) -> str | None:
 
 # Fail closed on every unresolved task. Where the unresolved field is in every
 # official condition, check_condition already refuses (missing field, or a varying
-# field without a rule). Where it is optional (MAT-H01, H02, H05, H06, H07), the
+# field without a rule). Where it is optional (MAT-H01), the
 # condition would otherwise run silently on the task's default, so reject it here.
 # The task's own consistency check comes back when it leaves UNRESOLVED.
 for _task_id in UNRESOLVED:

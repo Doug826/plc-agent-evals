@@ -76,6 +76,28 @@ def checked_by_consistency(value: Any) -> str | None:
     return None
 
 
+# The guard's own wording for a fixed field: it never says what the fixed value is.
+FIXED = "is fixed for this task and cannot be changed"
+
+
+class FixedAtDefault:
+    """Rule for an optional field kept fixed at the task's own default.
+
+    For a field that has no stated range (the PLCWorld authors' "review" fields, kept
+    fixed pending clarification) and is absent from most official conditions, so the
+    task's built-in default applies. build_condition leaves it out (its official
+    values differ), so the default is what every custom condition runs with. If the
+    field is present, only values listed here as equal to that default are allowed.
+    Never settable by the agent.
+    """
+
+    def __init__(self, *same_as_default: Any) -> None:
+        self._allowed = frozenset(json.dumps(v, sort_keys=True) for v in same_as_default)
+
+    def __call__(self, value: Any) -> str | None:
+        return None if json.dumps(value, sort_keys=True) in self._allowed else FIXED
+
+
 @dataclass(frozen=True)
 class TaskRanges:
     rules: Mapping[str, Rule]
@@ -86,8 +108,16 @@ class TaskRanges:
     derive: Derive | None = None
 
     def settable(self) -> list[str]:
-        """The paths the agent sets itself: every rule except derived fields."""
-        return sorted(p for p, r in self.rules.items() if r is not checked_by_consistency)
+        """The paths the agent sets itself: every rule except derived and fixed fields."""
+        return sorted(
+            p
+            for p, r in self.rules.items()
+            if r is not checked_by_consistency and not isinstance(r, FixedAtDefault)
+        )
+
+    def kept_fixed(self) -> list[str]:
+        """Optional fields kept at the task's default (FixedAtDefault rules)."""
+        return sorted(p for p, r in self.rules.items() if isinstance(r, FixedAtDefault))
 
 
 # ---------- helpers added for the dev tasks beyond MAT-E01 / MOT-E03 ----------
@@ -150,92 +180,158 @@ def words(**rules: Rule) -> Rule:
 # Stimulus for the material tasks: request words at scan 0, then one Start pulse on
 # X10 (X10=1, then X10=0 one scan later). The agent sets only the request words, as
 # [{"scan": 0, "set": {...}}]; derive appends the Start pulse.
+#
+# The Start scan is never settable. Where every official condition shares it, it is
+# that fixed value. Where it differs, it is the task's own default: per the PLCWorld
+# authors (15 Dec), Start is the X10 rising edge in stimulus, its timing has no stated
+# range (a "review" field: keep fixed), and parameters/start_scan is metadata only.
 
 
 def start_pulse(start: int) -> list[dict[str, Any]]:
     return [{"scan": start, "set": {"X10": 1}}, {"scan": start + 1, "set": {"X10": 0}}]
 
 
-def request_stimulus(request: Rule, *, start: int | None) -> Rule:
-    """Rule for the whole stimulus list, after derive has added the Start pulse.
-
-    start=None: the Start scan is a separate parameter, so the task's consistency
-    check compares the pulse with it.
-    """
+def request_stimulus(request: Rule, *, start: int) -> Rule:
+    """Rule for the whole stimulus list, after derive has added the Start pulse."""
     message = 'must be [{"scan": 0, "set": {request words}}]; the Start pulse is added for you'
 
     def rule(value: Any) -> str | None:
         if not isinstance(value, list) or len(value) != 3:
             return message
         first = value[0]
-        if not isinstance(first, dict) or set(first) != {"scan", "set"} or first["scan"] != 0:
+        if not isinstance(first, dict) or set(first) != {"scan", "set"}:
             return message
-        if isinstance(first["scan"], bool):
+        if isinstance(first["scan"], bool) or first["scan"] != 0:
             return message
         problem = request(first["set"])
         if problem:
             return "scan 0 " + problem
-        pulse_start = start
-        if pulse_start is None:
-            second = value[1]
-            pulse_start = second.get("scan") if isinstance(second, dict) else None
-            if isinstance(pulse_start, bool) or not isinstance(pulse_start, int):
-                return message
-        if value[1:] != start_pulse(pulse_start):
+        if value[1:] != start_pulse(start):
             return message
         return None
 
     return rule
 
 
-def add_start_pulse(start: int | None) -> Derive:
-    """Derive hook: append the Start pulse to the agent's request words.
-
-    start=None reads parameters/start_scan; if that is missing (not yet settable),
-    the stimulus is left as given and check_condition rejects it.
-    """
+def add_start_pulse(start: int) -> Derive:
+    """Derive hook: append the Start pulse to the agent's request words."""
 
     def derive(scenario: dict[str, Any]) -> None:
         stimulus = scenario.get("stimulus")
-        pulse_start = start
-        if pulse_start is None:
-            parameters = scenario.get("parameters")
-            pulse_start = parameters.get("start_scan") if isinstance(parameters, dict) else None
-        if isinstance(pulse_start, bool) or not isinstance(pulse_start, int):
-            return
         if isinstance(stimulus, list) and len(stimulus) == 1:
-            scenario["stimulus"] = [*stimulus, *start_pulse(pulse_start)]
+            scenario["stimulus"] = [*stimulus, *start_pulse(start)]
 
     return derive
 
 
-def pulse_at_start_scan(scenario: Mapping[str, Any]) -> str | None:
-    """Consistency: the Start pulse must sit at parameters/start_scan."""
-    start = scenario["parameters"]["start_scan"]
-    if scenario["stimulus"][1:] != start_pulse(start):
-        return "stimulus Start pulse must be at parameters/start_scan"
-    return None
+def start_scan_kept_at(
+    start: int, *, request: Mapping[str, Any] | None = None
+) -> tuple[Consistency, Derive]:
+    """(consistency, derive) for a task whose parameters/start_scan is metadata only.
 
-
-def fixed_request_from_start_scan(request: Mapping[str, Any]) -> tuple[Consistency, Derive]:
-    """(consistency, derive) for a stimulus fully set by parameters/start_scan, with
-    fixed request words stated in the prompt (as MAT-E01 does by hand)."""
-
-    def expected(start: int) -> list[dict[str, Any]]:
-        return [{"scan": 0, "set": dict(request)}, *start_pulse(start)]
+    Both parameters/start_scan and the Start pulse are kept at `start` (mark both
+    paths checked_by_consistency). With `request`, the request words are fixed too
+    (stated in the prompt) and the whole stimulus is derived; without it, the agent
+    sets the request words and the stimulus rule must be request_stimulus(..., start).
+    """
+    pulse = add_start_pulse(start)
 
     def consistency(scenario: Mapping[str, Any]) -> str | None:
-        if scenario["stimulus"] != expected(scenario["parameters"]["start_scan"]):
-            words_text = ", ".join(f"{k}={v}" for k, v in request.items())
-            return (
-                f"stimulus must set {words_text} at scan 0, then X10=1 at "
-                "parameters/start_scan and X10=0 one scan later"
-            )
+        value = scenario["parameters"]["start_scan"]
+        if isinstance(value, bool) or not isinstance(value, int) or value != start:
+            return "parameters/start_scan " + FIXED
+        if request is not None:
+            if scenario["stimulus"] != [{"scan": 0, "set": dict(request)}, *start_pulse(start)]:
+                return "stimulus " + FIXED
         return None
 
     def derive(scenario: dict[str, Any]) -> None:
-        start = scenario.get("parameters", {}).get("start_scan")
-        if isinstance(start, int) and not isinstance(start, bool):
-            scenario["stimulus"] = expected(start)
+        parameters = scenario.setdefault("parameters", {})
+        if isinstance(parameters, dict):
+            parameters["start_scan"] = start
+        if request is not None:
+            scenario["stimulus"] = [{"scan": 0, "set": dict(request)}, *start_pulse(start)]
+        else:
+            pulse(scenario)
 
     return consistency, derive
+
+
+# Request lists (the hard motion tasks' "jobs"). The agent writes each request's
+# ranged fields; derive numbers the requests (id 1, 2, ...) and adds the fields with
+# no stated range at their fixed value (e.g. "record": null), overwriting any given.
+
+_MAX_DINT = 2**31 - 1
+
+
+def request_list(
+    fields: Mapping[str, Rule], *, lengths: Sequence[int], fixed: Mapping[str, Any]
+) -> Rule:
+    """Rule for a list of request objects, checked after derive.
+
+    Each request has exactly id, `fields` and `fixed`. ids must be distinct whole
+    numbers from 1 (any such ids, so that an official condition is accepted as it
+    stands); derive replaces them. The number of requests must be one of `lengths`.
+    Requests on the same lane are taken one at a time in list order, so they must be
+    listed in order of arrival_ms.
+    """
+    keys = {"id", *fields, *fixed}
+    added = ", ".join(["id", *fixed])
+    shape = (
+        "must keep this task's request structure: a list of requests, each an object "
+        f"with exactly {', '.join(fields)} ({added} added for you)"
+    )
+    fixed_text = {k: json.dumps(v, sort_keys=True) for k, v in fixed.items()}
+
+    def rule(value: Any) -> str | None:
+        if not isinstance(value, list) or len(value) not in lengths:
+            return shape
+        ids: set[int] = set()
+        last_arrival: dict[Any, Any] = {}
+        for entry in value:
+            if not isinstance(entry, dict) or set(entry) != keys:
+                return shape
+            for name, check in fields.items():
+                problem = check(entry[name])
+                if problem:
+                    return f"each request's {name} {problem}"
+            for name, text in fixed_text.items():
+                if json.dumps(entry[name], sort_keys=True) != text:
+                    return f"each request's {name} {FIXED}"
+            request_id = entry["id"]
+            if (
+                isinstance(request_id, bool)
+                or not isinstance(request_id, int)
+                or not 1 <= request_id <= _MAX_DINT
+                or request_id in ids
+            ):
+                return shape
+            ids.add(request_id)
+            lane, arrival = entry.get("lane"), entry.get("arrival_ms")
+            if lane in last_arrival and arrival < last_arrival[lane]:
+                return "requests on the same lane must be listed in order of arrival_ms"
+            last_arrival[lane] = arrival
+        return None
+
+    return rule
+
+
+def number_requests(path: str, fixed: Mapping[str, Any]) -> Derive:
+    """Derive hook for request_list: ids 1, 2, ... and the fixed fields."""
+
+    def derive(scenario: dict[str, Any]) -> None:
+        requests = scenario.get(path)
+        if not isinstance(requests, list):
+            return
+        scenario[path] = [
+            {
+                "id": number,
+                **{k: v for k, v in entry.items() if k != "id" and k not in fixed},
+                **fixed,
+            }
+            if isinstance(entry, dict)
+            else entry
+            for number, entry in enumerate(requests, start=1)
+        ]
+
+    return derive
