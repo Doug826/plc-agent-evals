@@ -26,6 +26,12 @@ SPLIT_V1 = HERE / "split-v1.json"
 CLUSTERS = HERE / "plant-clusters-v2.json"
 OUT = HERE / "split-v2.json"
 
+# Amendment 1 confirming check (tasks/check_calibration_reads.py, 17 Dec 2026): test tasks
+# whose plant is the same class, reading the same shared calibration values, as a dev task's
+# plant. MAT-M07 and dev MAT-E03 (5 keys); MAT-M03 and MAT-E05 and dev MAT-M04 (14 of 14).
+# A named sensitivity set only; the primary list is unchanged.
+CALIBRATION_MATCH = ("MAT-E05", "MAT-M03", "MAT-M07")
+
 _SUITES = {"MAT": "material", "MOT": "motion"}
 _TIERS = {"E": "easy", "M": "medium", "H": "hard"}
 
@@ -58,6 +64,7 @@ def make_split_v2(v1: dict[str, Any], clusters: dict[str, Any]) -> dict[str, Any
     if len(test) < FLOOR:
         raise ValueError(f"test would have {len(test)} tasks, below the floor of {FLOOR}: stop")
     strict = sorted(set(test_v1) - set(q_original))
+    calibration_match = sorted(set(test) - set(CALIBRATION_MATCH))
     return {
         "dataset_version": DATASET_VERSION,
         "derived_from": v1["dataset_version"],
@@ -72,7 +79,11 @@ def make_split_v2(v1: dict[str, Any], clusters: dict[str, Any]) -> dict[str, Any
         "floor": FLOOR,
         "counts": {
             "tasks": {"dev": len(dev), "test": len(test), "quarantine": len(q)},
-            "sensitivity": {"full60": len(test_v1), "strict40": len(strict)},
+            "sensitivity": {
+                "full60": len(test_v1),
+                "strict40": len(strict),
+                "calibration_match": len(calibration_match),
+            },
         },
         "strata": {
             "v1": strata_counts({"dev": dev, "test": test_v1}),
@@ -84,6 +95,7 @@ def make_split_v2(v1: dict[str, Any], clusters: dict[str, Any]) -> dict[str, Any
         "sensitivity_sets": {
             "full60": sorted(test_v1),
             "strict40": strict,
+            "calibration_match": calibration_match,
         },
     }
 

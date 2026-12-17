@@ -70,11 +70,12 @@ def test_v2_counts_and_floor() -> None:
     v2 = load_v2()
     assert v2["dataset_version"] == "split-v2" and v2["derived_from"] == "split-v1"
     assert v2["counts"]["tasks"] == {"dev": 40, "test": 54, "quarantine": 6}
-    assert v2["counts"]["sensitivity"] == {"full60": 60, "strict40": 40}
+    assert v2["counts"]["sensitivity"] == {"full60": 60, "strict40": 40, "calibration_match": 51}
     assert len(v2["test"]) >= v2["floor"] == 50
     assert v2["sensitivity_sets"]["full60"] == load()["test"]
     assert set(v2["test"]) <= set(v2["sensitivity_sets"]["full60"])
     assert set(v2["sensitivity_sets"]["strict40"]) <= set(v2["test"])
+    assert set(v2["sensitivity_sets"]["calibration_match"]) <= set(v2["test"])
 
 
 def test_v2_strata_add_up() -> None:
