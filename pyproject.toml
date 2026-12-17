@@ -30,9 +30,12 @@ select = ["E", "F", "I", "B", "UP"]
 pythonVersion = "3.11"
 typeCheckingMode = "standard"
 include = ["sim", "agent", "evals", "analysis", "ci", "tests"]
+extraPaths = ["tasks"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The split scripts in tasks/ are run as scripts; tests import them by module name.
+pythonpath = ["tasks"]
 markers = [
     "integration: needs a PLCWorld clone at PLCWORLD_DIR (skipped when it is unset or missing)",
 ]

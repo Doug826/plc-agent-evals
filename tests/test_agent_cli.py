@@ -70,7 +70,11 @@ def test_unknown_task_refused() -> None:
 @pytest.mark.parametrize("task", [TEST_TASK, QUARANTINE_TASK])
 @pytest.mark.parametrize("extra", [[], ["--allow-test"]])
 def test_cli_refuses_test_task(
-    extra: list[str], task: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    extra: list[str],
+    task: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr("agent.repo.ANALYSIS_PLAN", tmp_path / "missing.md")
     called = False
@@ -84,6 +88,11 @@ def test_cli_refuses_test_task(
     argv = ["--variant", "A", "--task", task, "--model", "test", "--seed", "1"]
     code = cli.main([*argv, "--out", str(out), *extra])
     assert code == 2 and not called and not out.exists()
+    # Refused by the lock, not as an unknown task.
+    err = capsys.readouterr().err
+    part = "quarantine" if task == QUARANTINE_TASK else "test"
+    assert f"{task} is a {part}-split task" in err and "is not in" not in err
+    assert ("is locked" if not extra else "analysis-plan.md does not exist") in err
 
 
 def test_cli_runs_dev_task_and_writes_record(

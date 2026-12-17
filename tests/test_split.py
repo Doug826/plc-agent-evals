@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 from pathlib import Path
 from typing import Any
 
+import make_split_v2 as make_v2
 import pytest
 
 SPLIT = Path(__file__).resolve().parents[1] / "tasks" / "split-v1.json"
@@ -44,10 +44,6 @@ def test_prefixes_match_suites() -> None:
 
 ROOT = Path(__file__).resolve().parents[1]
 SPLIT_V2 = ROOT / "tasks" / "split-v2.json"
-_spec = importlib.util.spec_from_file_location("make_split_v2", ROOT / "tasks" / "make_split_v2.py")
-assert _spec and _spec.loader
-make_v2 = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(make_v2)
 
 
 def load_v2() -> dict[str, Any]:

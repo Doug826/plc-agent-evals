@@ -19,6 +19,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from plant_clusters import quarantine
+
 DATASET_VERSION = "split-v2"
 FLOOR = 50
 HERE = Path(__file__).resolve().parent
@@ -26,9 +28,10 @@ SPLIT_V1 = HERE / "split-v1.json"
 CLUSTERS = HERE / "plant-clusters-v2.json"
 OUT = HERE / "split-v2.json"
 
-# Amendment 1 confirming check (tasks/check_calibration_reads.py, 17 Dec 2026): test tasks
-# whose plant is the same class, reading the same shared calibration values, as a dev task's
-# plant. MAT-M07 and dev MAT-E03 (5 keys); MAT-M03 and MAT-E05 and dev MAT-M04 (14 of 14).
+# Confirming check under amendment 1 (docs/split-v2-calibration-check.md, 17 Dec 2026),
+# reproduced by tasks/check_calibration_reads.py: test tasks whose plant is the same class,
+# reading the same shared calibration values, as a dev task's plant.
+# MAT-M07 and dev MAT-E03 (5 keys); MAT-M03 and MAT-E05 and dev MAT-M04 (14 of 14).
 # A named sensitivity set only; the primary list is unchanged.
 CALIBRATION_MATCH = ("MAT-E05", "MAT-M03", "MAT-M07")
 
@@ -42,13 +45,6 @@ def stratum(task_id: str) -> str:
     return f"{_SUITES[suite]}/{_TIERS[rest[0]]}"
 
 
-def quarantine(shared: dict[str, list[str]], dev: list[str], test: list[str]) -> list[str]:
-    """Test members of every shared cluster that also has a dev member (rule part b)."""
-    dev_set, test_set = set(dev), set(test)
-    out = {t for members in shared.values() if dev_set & set(members) for t in members}
-    return sorted(out & test_set)
-
-
 def strata_counts(parts: dict[str, list[str]]) -> dict[str, dict[str, int]]:
     keys = sorted({stratum(t) for ids in parts.values() for t in ids})
     return {k: {p: sum(stratum(t) == k for t in ids) for p, ids in parts.items()} for k in keys}
@@ -56,8 +52,8 @@ def strata_counts(parts: dict[str, list[str]]) -> dict[str, dict[str, int]]:
 
 def make_split_v2(v1: dict[str, Any], clusters: dict[str, Any]) -> dict[str, Any]:
     dev, test_v1 = list(v1["dev"]), list(v1["test"])
-    q = quarantine(clusters["shared"], dev, test_v1)
-    q_original = quarantine(clusters["original_rule"]["shared"], dev, test_v1)
+    q = quarantine(clusters["shared"], v1)
+    q_original = quarantine(clusters["original_rule"]["shared"], v1)
     if q != clusters["quarantine"] or q_original != clusters["original_rule"]["quarantine"]:
         raise ValueError("quarantine lists disagree with tasks/plant-clusters-v2.json")
     test = sorted(set(test_v1) - set(q))

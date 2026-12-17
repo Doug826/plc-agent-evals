@@ -2,21 +2,17 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 from pathlib import Path
 
+import check_calibration_reads as ccr
+import make_split_v2
+import plant_clusters as pc
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 CLUSTERS = ROOT / "tasks" / "plant-clusters-v2.json"
-_spec = importlib.util.spec_from_file_location(
-    "plant_clusters", ROOT / "tasks" / "plant_clusters.py"
-)
-assert _spec and _spec.loader
-pc = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(pc)
 
 _DIR = os.environ.get("PLCWORLD_DIR")
 
@@ -69,3 +65,25 @@ def test_committed_file_holds_no_plcworld_paths_or_hashes() -> None:
 def test_audit_regenerates_committed_file() -> None:
     out = pc.audit(Path(str(_DIR)))
     assert out == json.loads(CLUSTERS.read_text(encoding="utf-8"))
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not _DIR or not (Path(_DIR) / "evaluator" / "manifest.json").is_file(),
+    reason="PLCWORLD_DIR is not set or does not hold a PLCWorld clone",
+)
+def test_calibration_check_reproduces_calibration_match() -> None:
+    split = json.loads((ROOT / "tasks" / "split-v2.json").read_text(encoding="utf-8"))
+    pairs = ccr.calibration_pairs(Path(str(_DIR)), json.loads(CLUSTERS.read_text("utf-8")))
+    assert ccr.calibration_match(pairs, split) == list(make_split_v2.CALIBRATION_MATCH)
+
+
+def test_calibration_match_rule() -> None:
+    split = {"dev": ["D"], "test": ["T1", "T2", "T3"], "quarantine": ["Q"]}
+    pairs = [
+        ccr.Pair("D", "T1", True, ("k",), 3),  # same class, shared key: match
+        ccr.Pair("D", "T2", False, ("k",), 3),  # different class
+        ccr.Pair("T3", "D", True, (), 3),  # no shared key
+        ccr.Pair("Q", "D", True, ("k",), 3),  # quarantined already
+    ]
+    assert ccr.calibration_match(pairs, split) == ["T1"]
