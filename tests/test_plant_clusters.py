@@ -31,13 +31,29 @@ def test_cluster_tasks_is_transitive() -> None:
     assert groups == [["A", "B", "C"], ["D"]]
 
 
+def test_quarantine_takes_test_members_of_mixed_clusters_only() -> None:
+    split = {"dev": ["D1", "D2"], "test": ["T1", "T2", "T3"]}
+    groups = {"P1": ["D1", "T1"], "P2": ["T2", "T3"], "P3": ["D2"]}
+    assert pc.quarantine(groups, split) == ["T1"]
+
+
 def test_committed_file_covers_every_task_once() -> None:
     data = json.loads(CLUSTERS.read_text(encoding="utf-8"))
     split = json.loads((ROOT / "tasks" / "split-v1.json").read_text(encoding="utf-8"))
-    assert set(data["task_cluster"]) == set(split["dev"]) | set(split["test"])
-    for cid, members in data["shared"].items():
-        assert len(members) > 1
-        assert all(data["task_cluster"][t] == cid for t in members)
+    for section in (data, data["original_rule"]):
+        assert set(section["task_cluster"]) == set(split["dev"]) | set(split["test"])
+        for cid, members in section["shared"].items():
+            assert len(members) > 1
+            assert all(section["task_cluster"][t] == cid for t in members)
+        assert section["quarantine"] == pc.quarantine(section["shared"], split)
+
+
+def test_amended_rule_drops_calibration_only() -> None:
+    data = json.loads(CLUSTERS.read_text(encoding="utf-8"))
+    assert data["plant_files"] == ["plant.json", "mechanism-contract.json"]
+    assert data["original_rule"]["plant_files"] == data["plant_files"] + ["calibration.json"]
+    # The original rule only adds links, so its quarantine contains the amended one.
+    assert set(data["quarantine"]) <= set(data["original_rule"]["quarantine"])
 
 
 def test_committed_file_holds_no_plcworld_paths_or_hashes() -> None:
@@ -52,7 +68,4 @@ def test_committed_file_holds_no_plcworld_paths_or_hashes() -> None:
 )
 def test_audit_regenerates_committed_file() -> None:
     out = pc.audit(Path(str(_DIR)))
-    data = json.loads(CLUSTERS.read_text(encoding="utf-8"))
-    assert out["shared"] == data["shared"]
-    assert out["task_cluster"] == data["task_cluster"]
-    assert out["counts"] == data["counts"]
+    assert out == json.loads(CLUSTERS.read_text(encoding="utf-8"))
