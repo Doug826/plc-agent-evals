@@ -8,7 +8,9 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SPLIT_FILE = REPO_ROOT / "tasks" / "split-v1.json"
+SPLIT_FILE = REPO_ROOT / "tasks" / "split-v2.json"
+# Parts locked like test (CLAUDE.md rule 2, docs/split-v2-rule.md part d).
+LOCKED_PARTS = ("test", "quarantine")
 ANALYSIS_PLAN = REPO_ROOT / "docs" / "analysis-plan.md"
 
 
@@ -30,22 +32,31 @@ def check_task_allowed(
     split_path: Path = SPLIT_FILE,
     analysis_plan: Path = ANALYSIS_PLAN,
 ) -> str:
-    """Return the task's split ("dev" or "test"), or raise TaskNotAllowed.
+    """Return the task's split ("dev", "test" or "quarantine"), or raise TaskNotAllowed.
 
-    Test tasks need allow_test AND a docs/analysis-plan.md. Unknown tasks are refused.
+    Test and quarantine tasks are locked alike: they need allow_test AND a
+    docs/analysis-plan.md. Unknown tasks are refused.
     """
     split = read_split(split_path)
     if task_id in split["dev"]:
         return "dev"
-    if task_id in split["test"]:
-        if not allow_test:
-            raise TaskNotAllowed(f"{task_id} is a test-split task; the test split is locked")
-        if not analysis_plan.is_file():
-            raise TaskNotAllowed(
-                f"{task_id} is a test-split task and docs/analysis-plan.md does not exist"
-            )
-        return "test"
+    for part in LOCKED_PARTS:
+        if task_id in split.get(part, []):
+            if not allow_test:
+                raise TaskNotAllowed(
+                    f"{task_id} is a {part}-split task; the {part} split is locked"
+                )
+            if not analysis_plan.is_file():
+                raise TaskNotAllowed(
+                    f"{task_id} is a {part}-split task and docs/analysis-plan.md does not exist"
+                )
+            return part
     raise TaskNotAllowed(f"{task_id} is not in {split_path.name}")
+
+
+def locked_tasks(split: dict[str, Any]) -> set[str]:
+    """Every task locked like test: the test and quarantine parts."""
+    return {t for part in LOCKED_PARTS for t in split.get(part, [])}
 
 
 def _git(*args: str) -> str | None:

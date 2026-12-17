@@ -9,7 +9,7 @@ every simulate call gets "not available" (recorded as simulation_available=False
 
 The model is required and has no default. API keys come from the environment
 (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY via a git-ignored .env); they are never
-written anywhere. Test-split tasks are refused unless --allow-test is given AND
+written anywhere. Test and quarantine tasks are refused unless --allow-test is given AND
 docs/analysis-plan.md exists (CLAUDE.md rule 2). Grading the final program on the
 official conditions is a separate step: python -m evals.grade_run.
 """
@@ -64,8 +64,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     except TaskNotAllowed as exc:
         print(f"Refused: {exc}", file=sys.stderr)
         return 2
-    if split == "test":
-        print("Test-split run: append it to TEST_LOG.md (CLAUDE.md rule 2).", file=sys.stderr)
+    if split in ("test", "quarantine"):
+        print(
+            f"{split.capitalize()}-split run: append it to TEST_LOG.md (CLAUDE.md rule 2).",
+            file=sys.stderr,
+        )
 
     os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")
     from agent.core import run_agent  # imported late so a refusal touches nothing

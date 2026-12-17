@@ -64,7 +64,7 @@ PLCWORLD_DIR=../PLCWorld uv run pytest -m integration
 
 ## Cost/quality pilot
 
-`agent/pilot.py` runs variants A and B on 10 dev tasks with two cheap models at two reasoning efforts (80 runs), grades every program on all official conditions of its task, and writes `results/pilot/summary.md`: tokens, cost per run, time, success and safety per model, effort and variant, plus a projected cost for the full plan. Costs are USD list prices from `agent/config.py`; GBP figures use a fixed, approximate rate. It refuses test-split tasks and stops before starting if the worst-case cost is over `--max-usd` (default 8).
+`agent/pilot.py` runs variants A and B on 10 dev tasks with two cheap models at two reasoning efforts (80 runs), grades every program on all official conditions of its task, and writes `results/pilot/summary.md`: tokens, cost per run, time, success and safety per model, effort and variant, plus a projected cost for the full plan. Costs are USD list prices from `agent/config.py`; GBP figures use a fixed, approximate rate. It refuses test and quarantine tasks and stops before starting if the worst-case cost is over `--max-usd` (default 8).
 
 To run it in WSL:
 

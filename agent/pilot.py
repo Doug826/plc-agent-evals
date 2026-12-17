@@ -24,7 +24,7 @@ Steps:
    timeouts itself).
 4. Prints and writes <out-dir>/summary.md.
 
-Only dev-split tasks are allowed; test-split tasks are refused (CLAUDE.md rule 2).
+Only dev-split tasks are allowed; test and quarantine tasks are refused (CLAUDE.md rule 2).
 API keys come from the environment (.env); they are never read or printed here.
 """
 
@@ -55,7 +55,7 @@ from agent.config import (
 )
 from agent.effort import EFFORTS, Effort
 from agent.models import GradeRecord, RunRecord
-from agent.repo import REPO_ROOT, TaskNotAllowed, read_split
+from agent.repo import REPO_ROOT, TaskNotAllowed, locked_tasks, read_split
 
 DEFAULT_MODELS = ("anthropic:claude-haiku-5-5", "openai:gpt-6.1-terra")
 # C is allowed with --variants but not run by default (the presets were planned for A and B).
@@ -195,12 +195,16 @@ def record_key(record: RunRecord) -> tuple[str, str | None, str, str, int | None
 
 
 def check_dev_tasks(tasks: Iterable[str], split: dict[str, Any] | None = None) -> list[str]:
-    """Return the tasks if all are dev-split; raise TaskNotAllowed for test or unknown."""
+    """Return the tasks if all are dev-split; raise TaskNotAllowed for test, quarantine
+    or unknown tasks."""
     split = split or read_split()
     tasks = list(tasks)
-    test = [t for t in tasks if t in split["test"]]
+    locked = locked_tasks(split)
+    test = [t for t in tasks if t in locked]
     if test:
-        raise TaskNotAllowed(f"test-split tasks refused (the test split is locked): {test}")
+        raise TaskNotAllowed(
+            f"test-split tasks refused (the test and quarantine splits are locked): {test}"
+        )
     unknown = [t for t in tasks if t not in split["dev"]]
     if unknown:
         raise TaskNotAllowed(f"not dev-split tasks: {unknown}")
