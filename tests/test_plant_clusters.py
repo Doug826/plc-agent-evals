@@ -1,0 +1,58 @@
+"""Checks on the plant cluster audit (tasks/plant_clusters.py, docs/split-v2-rule.md)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+CLUSTERS = ROOT / "tasks" / "plant-clusters-v2.json"
+_spec = importlib.util.spec_from_file_location(
+    "plant_clusters", ROOT / "tasks" / "plant_clusters.py"
+)
+assert _spec and _spec.loader
+pc = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(pc)
+
+_DIR = os.environ.get("PLCWORLD_DIR")
+
+
+def test_motion_path_and_internal_id_are_one_key() -> None:
+    assert pc._package_key("motion-core", "tasks/mot_v07_d08_gear") == "motion-internal:MOT-V07-D08"
+    assert pc._package_key("material-core", "tasks/mat_v7_d15_selective").startswith("package:")
+
+
+def test_cluster_tasks_is_transitive() -> None:
+    groups = pc.cluster_tasks({"A": {"k1"}, "B": {"k1", "k2"}, "C": {"k2"}, "D": {"k3"}})
+    assert groups == [["A", "B", "C"], ["D"]]
+
+
+def test_committed_file_covers_every_task_once() -> None:
+    data = json.loads(CLUSTERS.read_text(encoding="utf-8"))
+    split = json.loads((ROOT / "tasks" / "split-v1.json").read_text(encoding="utf-8"))
+    assert set(data["task_cluster"]) == set(split["dev"]) | set(split["test"])
+    for cid, members in data["shared"].items():
+        assert len(members) > 1
+        assert all(data["task_cluster"][t] == cid for t in members)
+
+
+def test_committed_file_holds_no_plcworld_paths_or_hashes() -> None:
+    text = CLUSTERS.read_text(encoding="utf-8")
+    assert "tasks/" not in text and "sha256" not in text and "mat_" not in text
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(
+    not _DIR or not (Path(_DIR) / "evaluator" / "manifest.json").is_file(),
+    reason="PLCWORLD_DIR is not set or does not hold a PLCWorld clone",
+)
+def test_audit_regenerates_committed_file() -> None:
+    out = pc.audit(Path(str(_DIR)))
+    data = json.loads(CLUSTERS.read_text(encoding="utf-8"))
+    assert out["shared"] == data["shared"]
+    assert out["task_cluster"] == data["task_cluster"]
+    assert out["counts"] == data["counts"]
