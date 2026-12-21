@@ -226,7 +226,7 @@ def _simulate(deps: Deps, code: str, values: dict[str, Any]) -> dict[str, Any]:
             "could_not_run", False, reason=f"simulator_exception: {type(exc).__name__}: {exc}"[:500]
         )
         return {"status": "could_not_run", "message": SIM_INFRA_MSG}
-    shown = guard.filter_for_agent(result)
+    shown = guard.filter_for_agent(result, config=deps.sim_config)
     if shown.get("status") != "ran":
         # Infrastructure error: shown as could_not_run, recorded, not counted against C.
         record("could_not_run", False, reason=(result.infra_reason or "unknown")[:500])
@@ -248,10 +248,22 @@ def simulate_description(task_id: str) -> str:
         "field below, keyed by its path; each value must be inside the range the task "
         "specification states. Every other part of the condition is filled in for you.\n"
         'Returns {"status": "ran", "outcome": "passed" | "failed" | "program_error", '
-        '"task_success", "safety_violation", "problems": [...]} (plus "program_error" '
-        'text when the program could not run), or {"status": "rejected" | "unavailable" '
+        '"task_success", "safety_violation", "problems": [...], "events": {...} | null} '
+        '(plus "program_error" text when the program could not run, and then no events), '
+        'or {"status": "rejected" | "unavailable" '
         '| "could_not_run" | "refused", "message": ...}. A rejected condition still uses '
         "one of your simulate calls; could_not_run does not.\n"
+        '"events" summarises the I/O of your own run, or is null on tasks whose simulator '
+        'does not report I/O: {"scans_run", "completion_flag": {"address", "first_on_scan"}, '
+        '"timeline": [lines "scan <n>: <output> first on" | "first off" (BOOL outputs), '
+        '"scan <n>: <output> first non-zero" | "first back to 0" (numeric outputs), '
+        '"scan <n>: problem: <problem>"] (only each output\'s first on and first off; at most '
+        '20 lines in scan order, then "... N more"), "output_changes": {<output>: scans that '
+        'changed it}, "last_change_scan": {<output>: last scan that changed it}, '
+        '"unobserved": [addresses the simulator does not record], "final_values": '
+        "{<address>: value after the last scan}}. Addresses are those of the task's I/O "
+        "table, and only recorded addresses appear; scans count from 0; a problem has a scan "
+        "only where one is available.\n"
         f"Settable fields for this task: {fields}"
     )
 
