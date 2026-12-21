@@ -175,6 +175,13 @@ def test_test_tasks_refused() -> None:
         pilot.check_dev_tasks(["MAT-X99"])
 
 
+def test_quarantine_tasks_refused() -> None:
+    for task in SPLIT["quarantine"]:
+        with pytest.raises(TaskNotAllowed, match="quarantine"):
+            pilot.check_dev_tasks(["MAT-E01", task])
+    assert not set(pilot.DEV_TASKS) & set(SPLIT["quarantine"])
+
+
 def test_cli_refuses_test_task_before_anything(tmp_path: Path) -> None:
     runner = FakeRunner()
     argv = ["--tasks", "MAT-E01", TEST_TASK, "--out-dir", str(tmp_path)]

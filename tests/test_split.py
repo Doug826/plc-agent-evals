@@ -1,9 +1,13 @@
-"""Checks on the committed dev/test split (tasks/split-v1.json)."""
+"""Checks on the committed splits (tasks/split-v1.json and tasks/split-v2.json)."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
+
+import make_split_v2 as make_v2
+import pytest
 
 SPLIT = Path(__file__).resolve().parents[1] / "tasks" / "split-v1.json"
 
@@ -34,3 +38,60 @@ def test_prefixes_match_suites() -> None:
     split = load()
     ids = list(split["dev"]) + list(split["test"])  # type: ignore[arg-type]
     assert all(i.startswith(("MAT-", "MOT-")) for i in ids)
+
+
+# Split v2 (docs/split-v2-rule.md, docs/split-v2-amendment-1.md).
+
+ROOT = Path(__file__).resolve().parents[1]
+SPLIT_V2 = ROOT / "tasks" / "split-v2.json"
+
+
+def load_v2() -> dict[str, Any]:
+    return json.loads(SPLIT_V2.read_text(encoding="utf-8"))
+
+
+def test_v2_dev_is_v1_dev_unchanged() -> None:
+    assert load_v2()["dev"] == load()["dev"]
+
+
+def test_v2_is_v1_test_minus_quarantine() -> None:
+    v1, v2 = load(), load_v2()
+    test, q = set(v2["test"]), set(v2["quarantine"])
+    assert not test & q and not (test | q) & set(v2["dev"])
+    assert test | q == set(v1["test"])  # type: ignore[arg-type]
+    assert v2["quarantine"] == ["MAT-E09", "MAT-E12", "MAT-M09", "MAT-M10", "MOT-E04", "MOT-M03"]
+
+
+def test_v2_counts_and_floor() -> None:
+    v2 = load_v2()
+    assert v2["dataset_version"] == "split-v2" and v2["derived_from"] == "split-v1"
+    assert v2["counts"]["tasks"] == {"dev": 40, "test": 54, "quarantine": 6}
+    assert v2["counts"]["sensitivity"] == {"full60": 60, "strict40": 40, "calibration_match": 51}
+    assert len(v2["test"]) >= v2["floor"] == 50
+    assert v2["sensitivity_sets"]["full60"] == load()["test"]
+    assert set(v2["test"]) <= set(v2["sensitivity_sets"]["full60"])
+    assert set(v2["sensitivity_sets"]["strict40"]) <= set(v2["test"])
+    assert set(v2["sensitivity_sets"]["calibration_match"]) <= set(v2["test"])
+
+
+def test_v2_strata_add_up() -> None:
+    v2 = load_v2()
+    assert v2["strata"]["v1"] == load()["strata"]
+    for key, counts in v2["strata"]["v2"].items():
+        assert counts["dev"] == v2["strata"]["v1"][key]["dev"]
+        assert counts["test"] + counts["quarantine"] == v2["strata"]["v1"][key]["test"]
+    assert v2["strata"]["v2"]["material/easy"] == {"dev": 6, "test": 7, "quarantine": 2}
+
+
+def test_v2_is_reproducible_from_v1_and_clusters() -> None:
+    clusters = json.loads((ROOT / "tasks" / "plant-clusters-v2.json").read_text(encoding="utf-8"))
+    assert make_v2.make_split_v2(load(), clusters) == load_v2()
+
+
+def test_v2_stops_below_floor() -> None:
+    v1 = load()
+    clusters = json.loads((ROOT / "tasks" / "plant-clusters-v2.json").read_text(encoding="utf-8"))
+    strict = clusters["original_rule"]
+    clusters = {**clusters, "shared": strict["shared"], "quarantine": strict["quarantine"]}
+    with pytest.raises(ValueError, match="floor"):
+        make_v2.make_split_v2(v1, clusters)

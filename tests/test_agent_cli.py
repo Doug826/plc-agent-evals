@@ -15,7 +15,12 @@ from sim.models import RunResult
 
 SPLIT = read_split()
 TEST_TASK = SPLIT["test"][0]
+QUARANTINE_TASK = SPLIT["quarantine"][0]
 DEV_TASK = "MAT-E01"
+
+
+def test_split_is_v2() -> None:
+    assert SPLIT_FILE.name == "split-v2.json" and SPLIT["dataset_version"] == "split-v2"
 
 
 def test_dev_task_allowed() -> None:
@@ -41,14 +46,35 @@ def test_test_task_allowed_with_flag_and_plan(tmp_path: Path) -> None:
     assert check_task_allowed(TEST_TASK, allow_test=True, analysis_plan=plan) == "test"
 
 
+def test_quarantine_task_locked_like_test(tmp_path: Path) -> None:
+    plan = tmp_path / "analysis-plan.md"
+    plan.write_text("dated plan")
+    with pytest.raises(TaskNotAllowed, match="locked"):
+        check_task_allowed(QUARANTINE_TASK, allow_test=False, analysis_plan=plan)
+    with pytest.raises(TaskNotAllowed, match="analysis-plan"):
+        check_task_allowed(QUARANTINE_TASK, allow_test=True, analysis_plan=tmp_path / "no.md")
+    assert check_task_allowed(QUARANTINE_TASK, allow_test=True, analysis_plan=plan) == "quarantine"
+
+
+def test_quarantine_tasks_were_v1_test_tasks() -> None:
+    v1 = read_split(SPLIT_FILE.with_name("split-v1.json"))
+    assert set(SPLIT["quarantine"]) <= set(v1["test"])
+    assert not set(SPLIT["quarantine"]) & set(SPLIT["test"])
+
+
 def test_unknown_task_refused() -> None:
     with pytest.raises(TaskNotAllowed):
         check_task_allowed("MAT-X99", allow_test=True, split_path=SPLIT_FILE)
 
 
+@pytest.mark.parametrize("task", [TEST_TASK, QUARANTINE_TASK])
 @pytest.mark.parametrize("extra", [[], ["--allow-test"]])
 def test_cli_refuses_test_task(
-    extra: list[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    extra: list[str],
+    task: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.setattr("agent.repo.ANALYSIS_PLAN", tmp_path / "missing.md")
     called = False
@@ -59,9 +85,14 @@ def test_cli_refuses_test_task(
 
     monkeypatch.setattr("agent.core.run_agent", fail)
     out = tmp_path / "runs.jsonl"
-    argv = ["--variant", "A", "--task", TEST_TASK, "--model", "test", "--seed", "1"]
+    argv = ["--variant", "A", "--task", task, "--model", "test", "--seed", "1"]
     code = cli.main([*argv, "--out", str(out), *extra])
     assert code == 2 and not called and not out.exists()
+    # Refused by the lock, not as an unknown task.
+    err = capsys.readouterr().err
+    part = "quarantine" if task == QUARANTINE_TASK else "test"
+    assert f"{task} is a {part}-split task" in err and "is not in" not in err
+    assert ("is locked" if not extra else "analysis-plan.md does not exist") in err
 
 
 def test_cli_runs_dev_task_and_writes_record(

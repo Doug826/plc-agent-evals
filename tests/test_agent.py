@@ -455,7 +455,7 @@ def test_run_record_has_every_field(fake_plcworld: Path) -> None:
         "final_program_sha256",
     ):
         assert data[key] is not None, key
-    assert data["dataset_version"] == "split-v1"
+    assert data["dataset_version"] == "split-v2"
     assert len(data["prompt_hash"]) == 64
     assert data["seed"] == 11 and data["variant"] == "A" and data["task_id"] == "MAT-E01"
     assert data["usage_reported"] is True
