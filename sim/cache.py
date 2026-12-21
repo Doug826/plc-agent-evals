@@ -34,7 +34,7 @@ class NullCache:
 
 # Part of every key: bump when the stored RunResult changes shape. Changes to
 # _runner.py are picked up automatically through its hash.
-CACHE_SCHEMA = 1
+CACHE_SCHEMA = 2  # 2: RunResult gained problem_scans and io_summary
 
 
 def _canonical(value: Any) -> str:

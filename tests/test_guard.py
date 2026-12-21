@@ -14,10 +14,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from test_public_io import _add_spec, _set_prompt
 
 from sim import SimConfig, guard, run
 from sim.cache import cache_key
-from sim.models import RunResult
+from sim.models import IOSummary, RunResult, SignalSummary
 from sim.range_rules import FIXED, start_pulse
 from sim.ranges import RANGES, UNRESOLVED, checked_by_consistency, number
 
@@ -312,6 +313,7 @@ def test_filter_passed_shows_nothing_identifying() -> None:
         "safety_violation": False,
         "outcome": "passed",
         "problems": [],
+        "events": None,  # this result has no I/O summary
     }
     text = json.dumps(out)
     for leak in ("scenario_index", "elapsed", "trace", "123", "secret", "oracle"):
@@ -331,6 +333,20 @@ def test_filter_maps_rules_to_public_problems_only() -> None:
     assert out["problems"] == ["completion_claimed_wrongly", "safety_requirement_violated"]
 
 
+def test_motion_rule_ids_with_no_prefix_map_to_public_names() -> None:
+    """Motion checkers prefix rule ids with "no_"; the exact id still wins."""
+    out = guard.filter_for_agent(
+        _result(
+            task_success=False,
+            safety_violation=False,
+            failed_rules=["no_premature_completion", "no_result_not_held", "no_excess_sway"],
+        )
+    )
+    assert out["problems"] == ["completion_claimed_wrongly", "result_not_held"]
+    out = guard.filter_for_agent(_result(task_success=False, failure_reason="no_completion"))
+    assert out["problems"] == ["not_completed_in_time"]
+
+
 def test_filter_unknown_failure_is_generic() -> None:
     out = guard.filter_for_agent(
         _result(task_success=False, safety_violation=False, failed_rules=["buffer_limit_x"])
@@ -348,6 +364,159 @@ def test_filter_program_error_and_infra() -> None:
     assert out["outcome"] == "program_error" and "Watchdog" in out["program_error"]
     infra = guard.filter_for_agent(_result(status="infra_error", infra_reason="bridge_timeout"))
     assert infra["status"] == "could_not_run" and "bridge" not in json.dumps(infra)
+
+
+def test_cache_schema_is_2_and_part_of_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sim.cache
+
+    assert sim.cache.CACHE_SCHEMA == 2
+    key = cache_key("prog", "MAT-E01", {"x": 1}, plcworld_version=V)
+    monkeypatch.setattr(sim.cache, "CACHE_SCHEMA", 1)
+    assert cache_key("prog", "MAT-E01", {"x": 1}, plcworld_version=V) != key
+
+
+# ---------- filter_for_agent: the I/O event summary ----------
+
+EVENT_IO = [
+    {"address": "X10", "direction": "input", "type": "BOOL", "meaning": "Start."},
+    {"address": "D10", "direction": "input", "type": "INT", "meaning": "Count."},
+    {"address": "Y2", "direction": "output", "type": "BOOL", "meaning": "Completion claim."},
+    {"address": "Y20", "direction": "output", "type": "BOOL", "meaning": "grip."},
+    {"address": "D20", "direction": "output", "type": "DINT", "meaning": "Speed command."},
+]
+HIDDEN_ADDRESS = "M_PLANT_SECRET_7"
+HIDDEN_KIND = "oracle_secret_kind"
+
+
+def _public_world(root: Path, io: list[dict[str, str]]) -> SimConfig:
+    rows = "".join(f"| {r['address']} | {r['type']} | {r['direction']} | x |\n" for r in io)
+    _set_prompt(
+        root, "# MAT-E01\n\n| Address | Type | Direction | Meaning |\n|---|---|---|---|\n" + rows
+    )
+    _add_spec(root, io)
+    return SimConfig(plcworld_dir=root)
+
+
+def _sig(
+    first_on: int | None, first_off: int | None, changes: int, final: int, last: int | None = None
+) -> SignalSummary:
+    last = (
+        last
+        if last is not None
+        else max((x for x in (first_on, first_off) if x is not None), default=None)
+    )
+    return SignalSummary(
+        first_on=first_on, first_off=first_off, changes=changes, last_change=last, final=final
+    )
+
+
+def _summary(*, unobserved: list[str] | None = None, **signals: SignalSummary) -> IOSummary:
+    return IOSummary(scans=1600, signals=signals, unobserved=unobserved or [])
+
+
+def test_events_for_a_passing_run(fake_plcworld: Path) -> None:
+    config = _public_world(fake_plcworld, EVENT_IO)
+    summary = _summary(
+        X10=_sig(5, 6, 2, 0),
+        D10=_sig(0, None, 1, 1),
+        Y2=_sig(25, None, 1, 1),
+        Y20=_sig(5, None, 1, 1),
+        D20=_sig(6, 20, 3, 4, last=900),
+        unobserved=["D10", "NOT_PUBLIC"],
+    )
+    result = _result(task_success=True, safety_violation=False, io_summary=summary)
+    out = guard.filter_for_agent(result, config=config)
+    assert out["outcome"] == "passed" and out["problems"] == []
+    assert out["events"] == {
+        "scans_run": 1600,
+        "completion_flag": {"address": "Y2", "first_on_scan": 25},
+        # Outputs only, in scan order; inputs appear only in final_values.
+        "timeline": [
+            "scan 5: Y20 first on",
+            "scan 6: D20 first non-zero",
+            "scan 20: D20 first back to 0",
+            "scan 25: Y2 first on (completion flag)",
+        ],
+        "output_changes": {"Y2": 1, "Y20": 1, "D20": 3},
+        "last_change_scan": {"Y2": 25, "Y20": 5, "D20": 900},  # D20 kept moving after 20
+        "unobserved": ["D10"],  # only public addresses are ever named
+        "final_values": {"X10": 0, "D10": 1, "Y2": 1, "Y20": 1, "D20": 4},
+    }
+
+
+def test_events_show_scans_for_public_problems_only(fake_plcworld: Path) -> None:
+    config = _public_world(fake_plcworld, EVENT_IO)
+    result = _result(
+        task_success=False,
+        safety_violation=False,
+        failure_reason="false_completion",
+        failed_rules=["false_completion"],
+        problem_scans={"false_completion": 3, "premature_completion": 1, HIDDEN_KIND: 0},
+        io_summary=_summary(Y2=_sig(1, None, 1, 1)),
+    )
+    out = guard.filter_for_agent(result, config=config)
+    assert out["problems"] == ["completion_claimed_wrongly"]
+    assert out["events"]["timeline"] == [
+        "scan 1: Y2 first on (completion flag)",
+        "scan 1: problem: completion_claimed_wrongly",  # earliest of the two kinds
+    ]
+    assert HIDDEN_KIND not in json.dumps(out)
+
+
+def test_problem_scan_without_the_problem_in_the_list_is_not_shown(fake_plcworld: Path) -> None:
+    config = _public_world(fake_plcworld, EVENT_IO)
+    result = _result(
+        task_success=False,
+        safety_violation=False,
+        failed_rules=["buffer_limit_x"],
+        problem_scans={"result_not_held": 9},  # a checker scan the verdict did not use
+        io_summary=_summary(),
+    )
+    out = guard.filter_for_agent(result, config=config)
+    assert out["problems"] == ["task_requirement_not_met"]
+    assert out["events"]["timeline"] == []
+
+
+def test_timeline_is_capped_at_twenty(fake_plcworld: Path) -> None:
+    io = [
+        {"address": f"Y{20 + i}", "direction": "output", "type": "BOOL", "meaning": "x"}
+        for i in range(15)
+    ]
+    config = _public_world(fake_plcworld, io)
+    signals = {f"Y{20 + i}": _sig(100 - i, 200 + i, 2, 0) for i in range(15)}
+    summary = IOSummary(scans=1600, signals=signals)
+    out = guard.filter_for_agent(_result(task_success=True, io_summary=summary), config=config)
+    timeline = out["events"]["timeline"]
+    assert len(timeline) == 21 and timeline[-1] == "... 10 more"
+    assert timeline[0] == "scan 86: Y34 first on" and timeline[19] == "scan 204: Y24 first off"
+    assert out["events"]["completion_flag"] is None  # no Y2 and no "complete" output
+
+
+def test_events_never_show_addresses_outside_the_public_table(fake_plcworld: Path) -> None:
+    config = _public_world(fake_plcworld, EVENT_IO)
+    summary = IOSummary(
+        scans=1600,
+        signals={"Y2": _sig(4, None, 1, 1), HIDDEN_ADDRESS: _sig(1, 2, 2, 0)},
+        unobserved=[HIDDEN_ADDRESS + "_2"],
+    )
+    out = guard.filter_for_agent(
+        _result(task_success=False, safety_violation=False, io_summary=summary), config=config
+    )
+    text = json.dumps(out)
+    for leak in (HIDDEN_ADDRESS, "scenario_index", "elapsed", "123", "secret", "oracle", "raw"):
+        assert leak not in text, leak
+    assert set(out["events"]["final_values"]) == {"Y2"}
+
+
+def test_program_error_has_no_events(fake_plcworld: Path) -> None:
+    config = _public_world(fake_plcworld, EVENT_IO)
+    result = _result(
+        task_success=False,
+        io_summary=_summary(Y2=_sig(1, None, 1, 1)),
+        raw={"error": {"kind": "model", "phase": "program_scan", "message": "range"}},
+    )
+    out = guard.filter_for_agent(result, config=config)
+    assert out["outcome"] == "program_error" and "events" not in out
 
 
 def test_check_condition_requires_the_neutral_id() -> None:

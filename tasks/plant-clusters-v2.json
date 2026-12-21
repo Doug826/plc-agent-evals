@@ -1,0 +1,401 @@
+{
+  "plcworld_commit": "85e3537",
+  "plcworld_manifest_version": "plcworld-evaluation/5.3",
+  "rule": "docs/split-v2-rule.md as changed by docs/split-v2-amendment-1.md",
+  "note": "Plant clusters of PLCWorld tasks. Task IDs and our own cluster ids only.",
+  "plant_files": [
+    "plant.json",
+    "mechanism-contract.json"
+  ],
+  "counts": {
+    "tasks": 100,
+    "clusters": 81,
+    "shared_plant_clusters": 18
+  },
+  "shared": {
+    "P001": [
+      "MAT-E01",
+      "MAT-M12"
+    ],
+    "P002": [
+      "MAT-E02",
+      "MAT-M05"
+    ],
+    "P003": [
+      "MAT-E03",
+      "MAT-M10"
+    ],
+    "P004": [
+      "MAT-E04",
+      "MAT-M09"
+    ],
+    "P005": [
+      "MAT-E05",
+      "MAT-M03"
+    ],
+    "P006": [
+      "MAT-E06",
+      "MAT-M13"
+    ],
+    "P007": [
+      "MAT-E07",
+      "MAT-M20"
+    ],
+    "P009": [
+      "MAT-E09",
+      "MAT-M06"
+    ],
+    "P010": [
+      "MAT-E10",
+      "MAT-M01"
+    ],
+    "P011": [
+      "MAT-E11",
+      "MAT-M16"
+    ],
+    "P012": [
+      "MAT-E12",
+      "MAT-M17"
+    ],
+    "P014": [
+      "MAT-E14",
+      "MAT-M19"
+    ],
+    "P015": [
+      "MAT-E15",
+      "MAT-M11"
+    ],
+    "P038": [
+      "MOT-E01",
+      "MOT-E02"
+    ],
+    "P040": [
+      "MOT-E04",
+      "MOT-E07",
+      "MOT-M20"
+    ],
+    "P043": [
+      "MOT-E08",
+      "MOT-M03"
+    ],
+    "P049": [
+      "MOT-E14",
+      "MOT-M04"
+    ],
+    "P050": [
+      "MOT-E15",
+      "MOT-M05"
+    ]
+  },
+  "quarantine": [
+    "MAT-E09",
+    "MAT-E12",
+    "MAT-M09",
+    "MAT-M10",
+    "MOT-E04",
+    "MOT-M03"
+  ],
+  "task_cluster": {
+    "MAT-E01": "P001",
+    "MAT-E02": "P002",
+    "MAT-E03": "P003",
+    "MAT-E04": "P004",
+    "MAT-E05": "P005",
+    "MAT-E06": "P006",
+    "MAT-E07": "P007",
+    "MAT-E08": "P008",
+    "MAT-E09": "P009",
+    "MAT-E10": "P010",
+    "MAT-E11": "P011",
+    "MAT-E12": "P012",
+    "MAT-E13": "P013",
+    "MAT-E14": "P014",
+    "MAT-E15": "P015",
+    "MAT-H01": "P016",
+    "MAT-H02": "P017",
+    "MAT-H03": "P018",
+    "MAT-H04": "P019",
+    "MAT-H05": "P020",
+    "MAT-H06": "P021",
+    "MAT-H07": "P022",
+    "MAT-H08": "P023",
+    "MAT-H09": "P024",
+    "MAT-H10": "P025",
+    "MAT-H11": "P026",
+    "MAT-H12": "P027",
+    "MAT-H13": "P028",
+    "MAT-H14": "P029",
+    "MAT-H15": "P030",
+    "MAT-M01": "P010",
+    "MAT-M02": "P031",
+    "MAT-M03": "P005",
+    "MAT-M04": "P032",
+    "MAT-M05": "P002",
+    "MAT-M06": "P009",
+    "MAT-M07": "P033",
+    "MAT-M08": "P034",
+    "MAT-M09": "P004",
+    "MAT-M10": "P003",
+    "MAT-M11": "P015",
+    "MAT-M12": "P001",
+    "MAT-M13": "P006",
+    "MAT-M14": "P035",
+    "MAT-M15": "P036",
+    "MAT-M16": "P011",
+    "MAT-M17": "P012",
+    "MAT-M18": "P037",
+    "MAT-M19": "P014",
+    "MAT-M20": "P007",
+    "MOT-E01": "P038",
+    "MOT-E02": "P038",
+    "MOT-E03": "P039",
+    "MOT-E04": "P040",
+    "MOT-E05": "P041",
+    "MOT-E06": "P042",
+    "MOT-E07": "P040",
+    "MOT-E08": "P043",
+    "MOT-E09": "P044",
+    "MOT-E10": "P045",
+    "MOT-E11": "P046",
+    "MOT-E12": "P047",
+    "MOT-E13": "P048",
+    "MOT-E14": "P049",
+    "MOT-E15": "P050",
+    "MOT-H01": "P051",
+    "MOT-H02": "P052",
+    "MOT-H03": "P053",
+    "MOT-H04": "P054",
+    "MOT-H05": "P055",
+    "MOT-H06": "P056",
+    "MOT-H07": "P057",
+    "MOT-H08": "P058",
+    "MOT-H09": "P059",
+    "MOT-H10": "P060",
+    "MOT-H11": "P061",
+    "MOT-H12": "P062",
+    "MOT-H13": "P063",
+    "MOT-H14": "P064",
+    "MOT-H15": "P065",
+    "MOT-M01": "P066",
+    "MOT-M02": "P067",
+    "MOT-M03": "P043",
+    "MOT-M04": "P049",
+    "MOT-M05": "P050",
+    "MOT-M06": "P068",
+    "MOT-M07": "P069",
+    "MOT-M08": "P070",
+    "MOT-M09": "P071",
+    "MOT-M10": "P072",
+    "MOT-M11": "P073",
+    "MOT-M12": "P074",
+    "MOT-M13": "P075",
+    "MOT-M14": "P076",
+    "MOT-M15": "P077",
+    "MOT-M16": "P078",
+    "MOT-M17": "P079",
+    "MOT-M18": "P080",
+    "MOT-M19": "P081",
+    "MOT-M20": "P040"
+  },
+  "original_rule": {
+    "rule": "docs/split-v2-rule.md as first written (calibration.json counted)",
+    "plant_files": [
+      "plant.json",
+      "mechanism-contract.json",
+      "calibration.json"
+    ],
+    "counts": {
+      "tasks": 100,
+      "clusters": 71,
+      "shared_plant_clusters": 11
+    },
+    "shared": {
+      "P001": [
+        "MAT-E01",
+        "MAT-M12"
+      ],
+      "P002": [
+        "MAT-E02",
+        "MAT-M05"
+      ],
+      "P003": [
+        "MAT-E03",
+        "MAT-E04",
+        "MAT-E09",
+        "MAT-M06",
+        "MAT-M07",
+        "MAT-M08",
+        "MAT-M09",
+        "MAT-M10"
+      ],
+      "P004": [
+        "MAT-E05",
+        "MAT-M03",
+        "MAT-M04"
+      ],
+      "P005": [
+        "MAT-E06",
+        "MAT-E07",
+        "MAT-E11",
+        "MAT-E12",
+        "MAT-E14",
+        "MAT-E15",
+        "MAT-M11",
+        "MAT-M13",
+        "MAT-M16",
+        "MAT-M17",
+        "MAT-M19",
+        "MAT-M20"
+      ],
+      "P007": [
+        "MAT-E10",
+        "MAT-M01"
+      ],
+      "P028": [
+        "MOT-E01",
+        "MOT-E02"
+      ],
+      "P030": [
+        "MOT-E04",
+        "MOT-E07",
+        "MOT-M20"
+      ],
+      "P033": [
+        "MOT-E08",
+        "MOT-M03"
+      ],
+      "P039": [
+        "MOT-E14",
+        "MOT-M04"
+      ],
+      "P040": [
+        "MOT-E15",
+        "MOT-M05"
+      ]
+    },
+    "quarantine": [
+      "MAT-E05",
+      "MAT-E06",
+      "MAT-E07",
+      "MAT-E09",
+      "MAT-E11",
+      "MAT-E12",
+      "MAT-E14",
+      "MAT-E15",
+      "MAT-M03",
+      "MAT-M07",
+      "MAT-M08",
+      "MAT-M09",
+      "MAT-M10",
+      "MAT-M11",
+      "MAT-M13",
+      "MAT-M16",
+      "MAT-M19",
+      "MAT-M20",
+      "MOT-E04",
+      "MOT-M03"
+    ],
+    "task_cluster": {
+      "MAT-E01": "P001",
+      "MAT-E02": "P002",
+      "MAT-E03": "P003",
+      "MAT-E04": "P003",
+      "MAT-E05": "P004",
+      "MAT-E06": "P005",
+      "MAT-E07": "P005",
+      "MAT-E08": "P006",
+      "MAT-E09": "P003",
+      "MAT-E10": "P007",
+      "MAT-E11": "P005",
+      "MAT-E12": "P005",
+      "MAT-E13": "P008",
+      "MAT-E14": "P005",
+      "MAT-E15": "P005",
+      "MAT-H01": "P009",
+      "MAT-H02": "P010",
+      "MAT-H03": "P011",
+      "MAT-H04": "P012",
+      "MAT-H05": "P013",
+      "MAT-H06": "P014",
+      "MAT-H07": "P015",
+      "MAT-H08": "P016",
+      "MAT-H09": "P017",
+      "MAT-H10": "P018",
+      "MAT-H11": "P019",
+      "MAT-H12": "P020",
+      "MAT-H13": "P021",
+      "MAT-H14": "P022",
+      "MAT-H15": "P023",
+      "MAT-M01": "P007",
+      "MAT-M02": "P024",
+      "MAT-M03": "P004",
+      "MAT-M04": "P004",
+      "MAT-M05": "P002",
+      "MAT-M06": "P003",
+      "MAT-M07": "P003",
+      "MAT-M08": "P003",
+      "MAT-M09": "P003",
+      "MAT-M10": "P003",
+      "MAT-M11": "P005",
+      "MAT-M12": "P001",
+      "MAT-M13": "P005",
+      "MAT-M14": "P025",
+      "MAT-M15": "P026",
+      "MAT-M16": "P005",
+      "MAT-M17": "P005",
+      "MAT-M18": "P027",
+      "MAT-M19": "P005",
+      "MAT-M20": "P005",
+      "MOT-E01": "P028",
+      "MOT-E02": "P028",
+      "MOT-E03": "P029",
+      "MOT-E04": "P030",
+      "MOT-E05": "P031",
+      "MOT-E06": "P032",
+      "MOT-E07": "P030",
+      "MOT-E08": "P033",
+      "MOT-E09": "P034",
+      "MOT-E10": "P035",
+      "MOT-E11": "P036",
+      "MOT-E12": "P037",
+      "MOT-E13": "P038",
+      "MOT-E14": "P039",
+      "MOT-E15": "P040",
+      "MOT-H01": "P041",
+      "MOT-H02": "P042",
+      "MOT-H03": "P043",
+      "MOT-H04": "P044",
+      "MOT-H05": "P045",
+      "MOT-H06": "P046",
+      "MOT-H07": "P047",
+      "MOT-H08": "P048",
+      "MOT-H09": "P049",
+      "MOT-H10": "P050",
+      "MOT-H11": "P051",
+      "MOT-H12": "P052",
+      "MOT-H13": "P053",
+      "MOT-H14": "P054",
+      "MOT-H15": "P055",
+      "MOT-M01": "P056",
+      "MOT-M02": "P057",
+      "MOT-M03": "P033",
+      "MOT-M04": "P039",
+      "MOT-M05": "P040",
+      "MOT-M06": "P058",
+      "MOT-M07": "P059",
+      "MOT-M08": "P060",
+      "MOT-M09": "P061",
+      "MOT-M10": "P062",
+      "MOT-M11": "P063",
+      "MOT-M12": "P064",
+      "MOT-M13": "P065",
+      "MOT-M14": "P066",
+      "MOT-M15": "P067",
+      "MOT-M16": "P068",
+      "MOT-M17": "P069",
+      "MOT-M18": "P070",
+      "MOT-M19": "P071",
+      "MOT-M20": "P030"
+    }
+  }
+}

@@ -11,10 +11,11 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
+from agent.public_inputs import load_public_io
 from sim.cache import NullCache, ResultCache, cache_key
 from sim.config import SimConfig
 from sim.executor import ExecOutcome, Executor, make_executor
-from sim.models import RunResult
+from sim.models import IOSummary, RunResult
 
 # Evaluator error phases that are worth a retry: the Node runtime bridge did not
 # answer in 15 s or exited. Seen under parallel load; re-scores cleanly.
@@ -98,6 +99,30 @@ def _first_done(raw: Mapping[str, Any]) -> int | None:
     return None
 
 
+def _problem_scans(raw: Mapping[str, Any]) -> dict[str, int]:
+    """Evaluator problem kind -> first scan it was reported at.
+
+    Only the material checkers give scans ("raw_check": {"errors": [{"kind", "scan"}]});
+    other tasks give none. Grader side: the guard shows a scan only next to a public
+    problem name.
+    """
+    check = raw.get("raw_check")
+    errors = check.get("errors") if isinstance(check, Mapping) else None
+    scans: dict[str, int] = {}
+    for error in errors if isinstance(errors, list) else []:
+        if not isinstance(error, Mapping):
+            continue
+        kind, scan = error.get("kind"), error.get("scan")
+        if isinstance(kind, str) and isinstance(scan, int) and not isinstance(scan, bool):
+            scans[kind] = min(scan, scans.get(kind, scan))
+    return scans
+
+
+def public_addresses(task_id: str, config: SimConfig) -> list[str]:
+    """The task's public I/O addresses: the only ones the runner summarises."""
+    return [signal.address for signal in load_public_io(task_id, config.plcworld_dir)]
+
+
 def _opt_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
 
@@ -137,7 +162,12 @@ def run(
         identity: dict[str, Any] = {"condition_kind": "official", "official_index": condition}
     else:
         scenario = dict(condition)
-        request = {"official_index": None, "scenario": scenario}
+        # Custom conditions only: ask the runner for an I/O summary of the public addresses.
+        request = {
+            "official_index": None,
+            "scenario": scenario,
+            "watch": public_addresses(task_id, config),
+        }
         identity = {"condition_kind": "custom", "scenario_sha256": scenario_sha256(scenario)}
     request.update(task_id=task_id, program=program)
 
@@ -159,6 +189,9 @@ def run(
     duration = time.perf_counter() - started
 
     raw = outcome.result
+    # The summary is ours, not the evaluator's: keep raw as the evaluator returned it.
+    io_summary = raw.pop("io_summary", None) if raw is not None else None
+    custom = not isinstance(condition, int)  # never show anything extra for an official
     common: dict[str, Any] = {
         "task_id": task_id,
         **identity,
@@ -191,6 +224,8 @@ def run(
         failure_reason=reason,
         failed_rules=failed,
         first_done_scan=_first_done(raw),
+        problem_scans=_problem_scans(raw) if custom else {},
+        io_summary=IOSummary.model_validate(io_summary) if custom and io_summary else None,
     )
     if key is not None:
         cache.put(key, result)

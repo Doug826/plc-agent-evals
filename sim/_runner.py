@@ -11,13 +11,22 @@ It reads one JSON request on stdin:
       "task_id": "MAT-E01",
       "official_index": 0,          # or null when "scenario" is given
       "scenario": null,             # or a dict shaped like the task's official scenarios
-      "program": "PROGRAM ... END_PROGRAM"
+      "program": "PROGRAM ... END_PROGRAM",
+      "watch": ["X10", "Y2", ...]   # optional: public I/O addresses to summarise
     }
 
 and prints one JSON line on stdout: {"result": {...}} with the evaluator's
 result dict (stamped like evaluate.py does, plus trace_sha256), or
 {"runner_error": {...}} if the runner itself failed before a result existed.
 Anything the evaluator prints goes to stderr so stdout stays parseable.
+
+With "watch" (sent for custom conditions only), the result also gets "io_summary":
+for each watched address, the first scan it was on, the first scan it went back to
+zero, how many scans changed it, the last scan that changed it and its final value,
+plus the watched addresses the run never recorded (see _io_summary). The values are
+read from the PLC memory after each scan (_record_scans): the frames hold only the
+addresses PLCWorld observes, which on some tasks is a few of the public ones. Common
+backend only; other backends get no summary. Nothing else is returned.
 
 PLCWorld files are never modified. A custom scenario is run by patching the
 evaluator in memory, one index past the task's registered conditions:
@@ -175,16 +184,80 @@ def run(request: dict[str, Any]) -> dict[str, Any]:
         else:
             raise ValueError("Unsupported backend: " + str(backend_name))
 
+        watch = [str(a) for a in request.get("watch") or []]
+        scans = _record_scans(backend, watch) if watch and backend_name == "common" else None
         if backend_name == "common":
             result, frames = backend.run_case(task_id, program, index)
         else:
             result = backend.evaluate(task_id, program, index, True)
             frames = result.pop("frames", [])
         ev.stamp(result, row)
+        if scans is not None:
+            # One recorded scan per frame; a scan that raised has no frame.
+            result["io_summary"] = _io_summary(scans[: len(frames)], watch)
         raw = json.dumps(frames, ensure_ascii=False, separators=(",", ":")).encode()
         result["trace_sha256"] = hashlib.sha256(raw).hexdigest()
     ev.verify()
     return result
+
+
+def _record_scans(backend: Any, watch: list[str]) -> list[dict[str, Any]]:
+    """Record the watched addresses' values after every program scan; return the list.
+
+    Wraps the common backend's Runtime.run_scan, which stores the bridge's values for
+    every address in the task's binding in runtime.memory.values (uppercase address ->
+    int, for BOOL, INT and DINT alike). It only reads them: the run, the frames and the
+    verdict are unchanged. One process per run, so the patch never outlives it.
+    """
+    scans: list[dict[str, Any]] = []
+    original = backend.Runtime.run_scan
+
+    def run_scan(self: Any, inputs: Any) -> None:
+        original(self, inputs)
+        values = self.memory.values
+        scans.append({a: values[a.upper()] for a in watch if a.upper() in values})
+
+    backend.Runtime.run_scan = run_scan
+    return scans
+
+
+def _io_summary(scans: list[dict[str, Any]], watch: list[str]) -> dict[str, Any]:
+    """Summarise the watched addresses over the run, one values dict per scan.
+
+    "On" means non-zero, and the value before the first scan counts as 0. Scans count
+    from 0. Addresses no scan recorded are listed in "unobserved", in watch order.
+    """
+    previous: dict[str, Any] = {a: 0 for a in watch}
+    summary: dict[str, dict[str, Any]] = {}
+    for scan, values in enumerate(scans):
+        for address in watch:
+            if address not in values:
+                continue
+            value = values[address]
+            s = summary.setdefault(
+                address,
+                {
+                    "first_on": None,
+                    "first_off": None,
+                    "changes": 0,
+                    "last_change": None,
+                    "final": None,
+                },
+            )
+            if value != previous[address]:
+                s["changes"] += 1
+                s["last_change"] = scan
+            if value and s["first_on"] is None:
+                s["first_on"] = scan
+            elif not value and s["first_on"] is not None and s["first_off"] is None:
+                s["first_off"] = scan
+            s["final"] = value
+            previous[address] = value
+    return {
+        "scans": len(scans),
+        "signals": {a: summary[a] for a in watch if a in summary},
+        "unobserved": [a for a in watch if a not in summary],
+    }
 
 
 GATE_TIMEOUT_S = 15  # what PLCWorld's evaluators allow the gate

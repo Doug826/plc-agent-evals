@@ -8,7 +8,8 @@ system = PLCWorld's shared system instructions
 user   = the task's PLCWorld user prompt, unchanged
 
 v3 carries the v2 texts of A and B over unchanged, so all three variants share one
-version; only C's texts are new.
+version; only C's texts are new. v4 (10 Dec 2026 decision) changes only C's simulate
+note: simulate results now include an I/O event summary. A and B texts are unchanged.
 
 The prompt hash covers the version, variant, both messages, the output schema and
 the tool descriptions, so any change the model could see changes the hash.
@@ -26,7 +27,7 @@ from agent.config import AgentCaps, Variant
 from agent.public_inputs import PublicTask
 
 PROMPTS_DIR = Path(__file__).resolve().parent / "prompts"
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 
 
 @dataclass(frozen=True)

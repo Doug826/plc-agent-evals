@@ -91,6 +91,12 @@ def fake_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sim.wrapper, "cache_key", key)
 
 
+@pytest.fixture(autouse=True)
+def fake_public_io(monkeypatch: pytest.MonkeyPatch) -> None:
+    """CONFIG points at no PLCWorld: stand in a public I/O list for custom conditions."""
+    monkeypatch.setattr(sim.wrapper, "public_addresses", lambda task_id, config: ["X10", "Y2"])
+
+
 def test_ok_result_fields() -> None:
     fake = FakeExecutor([ExecOutcome(result=OK_RESULT)])
     r = run("MAT-E01", 0, PROGRAM, config=CONFIG, executor=fake)
@@ -131,6 +137,45 @@ def test_custom_condition_is_hashed_and_sent() -> None:
     reordered = {"request": {"dock": 400}, "start_ms": 30, "id": "custom"}
     assert r.scenario_sha256 == sim.wrapper.scenario_sha256(reordered)
     assert fake.requests[0]["scenario"] == scenario and fake.requests[0]["official_index"] is None
+    assert fake.requests[0]["watch"] == ["X10", "Y2"]
+
+
+def test_official_condition_asks_for_no_io_summary_and_keeps_none() -> None:
+    raw = {**OK_RESULT, "io_summary": {"scans": 3, "signals": {}}}
+    raw["raw_check"] = {"first_done": 1, "errors": [{"kind": "false_completion", "scan": 1}]}
+    fake = FakeExecutor([ExecOutcome(result=raw)])
+    r = run("MAT-E01", 0, PROGRAM, config=CONFIG, executor=fake)
+    assert "watch" not in fake.requests[0]
+    assert r.io_summary is None and r.problem_scans == {}
+
+
+def test_custom_io_summary_moves_out_of_raw_and_problem_scans_are_kept() -> None:
+    summary = {
+        "scans": 40,
+        "signals": {
+            "X10": {"first_on": 3, "first_off": 4, "changes": 2, "final": 0},
+            "Y2": {"first_on": 0, "first_off": None, "changes": 1, "final": 1},
+        },
+    }
+    errors = [
+        {"kind": "false_completion", "scan": 7, "scope": "goal"},
+        {"kind": "false_completion", "scan": 2, "scope": "goal"},
+        {"kind": "completion_hold", "scan": 9, "scope": "goal"},
+        {"kind": "bad_scan", "scan": True},  # not a scan
+        "not a dict",
+    ]
+    raw = {**FAIL_RESULT, "io_summary": summary, "raw_check": {"errors": errors}}
+    r = run(
+        "MAT-E01",
+        {"id": "c"},
+        PROGRAM,
+        config=CONFIG,
+        executor=FakeExecutor([ExecOutcome(result=raw)]),
+    )
+    assert r.io_summary is not None and r.io_summary.scans == 40
+    assert r.io_summary.signals["X10"].first_on == 3 and r.io_summary.signals["Y2"].final == 1
+    assert r.raw is not None and "io_summary" not in r.raw
+    assert r.problem_scans == {"false_completion": 2, "completion_hold": 9}
 
 
 def test_bool_condition_rejected() -> None:
