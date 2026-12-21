@@ -76,9 +76,8 @@ DEFAULT_OUT_DIR = REPO_ROOT / "results" / "pilot"
 #           MAT-H05 113.4, MAT-H02 123.3, MAT-H06 140.6
 #   Medium: MOT-M20 0.9, MOT-M01 1.5, MOT-M04 1.5, MAT-M01 2.4, MAT-M06 2.6, others 1.8-16.9
 #   Easy:   MOT-E* 0.6-1.0, MAT-E* 1.1-1.9
-# The fastest per family and tier are taken. Every dev Hard task has an UNRESOLVED
-# range entry on the dev-ranges branch; that does not matter here, because A and B
-# never use custom conditions. Grading all official conditions of one program on
+# The fastest per family and tier are taken. Range coverage does not matter here,
+# because A and B never use custom conditions. Grading all official conditions of one program on
 # these ten tasks takes about 4 minutes in total (MAT-H09 about 2.3, MOT-H01 about 1).
 PILOT_TASKS: tuple[str, ...] = (
     "MAT-E08",
@@ -745,7 +744,7 @@ def render_simulate(summaries: Sequence[GroupSummary]) -> list[str]:
         "## Simulate (C)",
         "",
         "Counted calls are those that ran or that the guard rejected. Runs without "
-        "simulation are on tasks with no usable ranges (sim/ranges.py UNRESOLVED); they "
+        "simulation are on tasks without usable ranges (none in sim/ranges.py at present); they "
         "still ran, with every simulate call answered 'not available'. A mismatch is a "
         "run whose tested_conditions do not match the conditions it simulated.",
         "",

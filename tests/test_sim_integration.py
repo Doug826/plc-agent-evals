@@ -143,7 +143,8 @@ def test_endless_loop_is_a_program_failure_not_infra(config: SimConfig) -> None:
 
 # --- I/O event summary (custom conditions only) ------------------------------------
 
-E01_VALUES = {"parameters/parent_parameters/grip_seconds": 0.15, "parameters/start_scan": 5}
+# MAT-E01 Start is kept at the task default, scan 3 (ranges v2); only grip is set.
+E01_VALUES = {"parameters/parent_parameters/grip_seconds": 0.15}
 E14_VALUES = {"initial/a": 950, "initial/c": -4, "initial/c_velocity": 6}
 
 
@@ -164,8 +165,8 @@ def test_mat_e01_events_pass_and_fail(config: SimConfig) -> None:
     assert events["scans_run"] == 1600
     # The completion flag's first scan agrees with the evaluator's own first_done.
     assert events["completion_flag"] == {"address": "Y2", "first_on_scan": result.first_done_scan}
-    assert events["timeline"][0] == "scan 5: Y20 first on"  # grip on the start scan we chose
-    assert events["unobserved"] == [] and events["last_change_scan"] == {"Y2": 25, "Y20": 5}
+    assert events["timeline"][0] == "scan 3: Y20 first on"  # grip on the Start scan (3)
+    assert events["unobserved"] == [] and events["last_change_scan"] == {"Y2": 23, "Y20": 3}
     assert events["final_values"] == {"X10": 0, "D10": 1, "Y2": 1, "Y20": 1, "X20": 1}
 
     early = program.replace("Y2 := done;", "Y2 := TRUE;")

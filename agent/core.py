@@ -64,7 +64,7 @@ from agent.prompt import AssembledPrompt, assemble
 from agent.public_inputs import load_public_task
 from agent.repo import dataset_version, git_commit, git_dirty
 from sim import guard
-from sim.ranges import RANGES, UNRESOLVED
+from sim.ranges import AGENT_NOTES, RANGES, UNRESOLVED
 
 Checker = Callable[[str, str], sim.CheckResult]  # (task_id, program) -> result
 # (task_id, scenario, program) -> grader-side result; only ever passed to filter_for_agent.
@@ -238,8 +238,13 @@ def _simulate(deps: Deps, code: str, values: dict[str, Any]) -> dict[str, Any]:
 
 def simulate_description(task_id: str) -> str:
     """The simulate tool's description for one task: settable field names only."""
+    note = ""
     if simulation_available(task_id):
         fields = ", ".join(RANGES[task_id].settable())
+        if task_id in AGENT_NOTES:
+            note = (
+                "\nNot stated in the specification, so set for this study: " + AGENT_NOTES[task_id]
+            )
     else:
         fields = "none (simulation is not available for this task)"
     return (
@@ -264,7 +269,7 @@ def simulate_description(task_id: str) -> str:
         "{<address>: value after the last scan}}. Addresses are those of the task's I/O "
         "table, and only recorded addresses appear; scans count from 0; a problem has a scan "
         "only where one is available.\n"
-        f"Settable fields for this task: {fields}"
+        f"Settable fields for this task: {fields}{note}"
     )
 
 

@@ -16,7 +16,9 @@ The agent sends only the values it may set (RANGES[task].settable()), as
 all official conditions share, so the agent never needs, or sees, a template.
 
 An exact copy of an official condition is accepted like any other in-range
-condition: rejecting it would tell the agent it had found one.
+condition (rejecting it would tell the agent it had found one), unless it differs in
+a field kept fixed (no stated range). The agent cannot write such a field through
+build_condition, so that rejection never reaches it.
 """
 
 from __future__ import annotations

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -44,13 +45,47 @@ from agent.core import (
 from agent.prompt import assemble
 from agent.public_inputs import load_public_task
 from sim.models import IOSummary, SignalSummary
+from sim.range_rules import TaskRanges, checked_by_consistency, number, start_pulse
 from sim.ranges import RANGES, UNRESOLVED
 
 GRIP = "parameters/parent_parameters/grip_seconds"
 START = "parameters/start_scan"
 IN_RANGE = {GRIP: 0.15, START: 5}
 OUT_OF_RANGE = {GRIP: 0.5, START: 5}
-UNRESOLVED_TASK = "MAT-E02"
+UNRESOLVED_TASK = "MAT-M15"
+
+
+def _test_start_agrees(scenario: Mapping[str, Any]) -> str | None:
+    start = scenario["parameters"]["start_scan"]
+    if scenario["stimulus"] != [{"scan": 0, "set": {"D10": 1}}, *start_pulse(start)]:
+        return "stimulus must agree with parameters/start_scan"
+    return None
+
+
+def _test_stimulus(scenario: dict[str, Any]) -> None:
+    start = scenario["parameters"]["start_scan"]
+    scenario["stimulus"] = [{"scan": 0, "set": {"D10": 1}}, *start_pulse(start)]
+
+
+# Test-only ranges for MAT-E01 with two settable fields, one feeding a derive hook (the
+# real MAT-E01 now keeps its Start scan fixed, leaving one settable field). These tests
+# are about the simulate tool, not about MAT-E01's real ranges (tests/test_guard.py).
+_TEST_E01 = TaskRanges(
+    rules={
+        GRIP: number(0.10, 0.20),
+        START: number(1, 100, integer=True),
+        "stimulus": checked_by_consistency,
+    },
+    consistency=_test_start_agrees,
+    derive=_test_stimulus,
+)
+
+
+@pytest.fixture(autouse=True)
+def _two_field_mat_e01(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if request.node.get_closest_marker("integration") is None:  # real tasks use real ranges
+        monkeypatch.setitem(RANGES, "MAT-E01", _TEST_E01)
+
 
 # Things that sit in official scenarios or grader-side results only.
 SECRET_ID = "official_case_SECRET_ID"
@@ -109,8 +144,12 @@ def _add_public_task(root: Path, task_id: str) -> None:
 
 
 @pytest.fixture
-def plcworld_c(fake_plcworld: Path) -> Path:
-    """fake_plcworld plus a fake evaluator for MAT-E01 and a public prompt for MAT-E02."""
+def plcworld_c(fake_plcworld: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """fake_plcworld plus a fake evaluator for MAT-E01 and a public prompt for MAT-E02.
+
+    UNRESOLVED_TASK is marked unresolved here: since 21 Dec no real task is, but the
+    fail-closed path must keep working for any task added to UNRESOLVED later."""
+    monkeypatch.setitem(UNRESOLVED, UNRESOLVED_TASK, ["stimulus"])
     ev = fake_plcworld / "evaluator"
     officials = [_official(0, 0.10, 3), _official(1, 0.20, 7)]
     rows = [{"id": "MAT-E01", "backend": "priority", "conditions": len(officials)}]
@@ -554,10 +593,12 @@ def test_real_variant_c_simulates_mat_e01() -> None:
     assert PLCWORLD is not None
     program = (FIXTURES / "mat_e01_program.st").read_text()
 
+    real = {GRIP: 0.15}  # the real MAT-E01 ranges: the Start scan is kept fixed
+
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
         if not _sim_returns(messages):
-            return _simulate(IN_RANGE, program)
-        return _final(info, [json.dumps(IN_RANGE)], program)
+            return _simulate(real, program)
+        return _final(info, [json.dumps(real)], program)
 
     record, messages = run_agent(
         "C", "MAT-E01", FunctionModel(model_fn), seed=1, caps=CAPS, plcworld_dir=PLCWORLD
@@ -604,3 +645,18 @@ def test_parallel_simulate_calls_cannot_exceed_the_cap(plcworld_c: Path) -> None
     statuses = sorted(r["status"] for r in _sim_returns(messages))
     assert statuses == ["ran", "refused", "refused"]
     assert len(simulator.calls) == 1 and record.simulate_calls == 1
+
+
+def test_tool_description_states_study_conventions() -> None:
+    from sim.ranges import AGENT_NOTES, STUDY_CONVENTIONS
+
+    assert set(AGENT_NOTES) == set(STUDY_CONVENTIONS)
+    for task_id, note in AGENT_NOTES.items():
+        assert note in simulate_description(task_id), task_id
+    text = simulate_description("MAT-H01")
+    assert "a_release_s must be one of 0, 1, 2, 3, 4, 5" in text
+    assert "exit_ready_s must be one of 0, 10, 30, 60, 85" in text
+    assert "scan 5" in simulate_description("MAT-M15")
+    for task_id in ("MOT-H01", "MOT-H02", "MOT-H04", "MOT-H07", "MOT-H09", "MOT-H11"):
+        assert "1 to 4 requests" in simulate_description(task_id), task_id
+    assert "set for this study" not in simulate_description("MAT-E01")
