@@ -267,13 +267,19 @@ _MAX_DINT = 2**31 - 1
 
 
 def request_list(
-    fields: Mapping[str, Rule], *, min_requests: int, max_requests: int, fixed: Mapping[str, Any]
+    fields: Mapping[str, Rule],
+    *,
+    min_requests: int,
+    max_requests: int,
+    fixed: Mapping[str, Any],
+    both_lanes: bool = False,
 ) -> Rule:
     """Rule for a list of request objects, checked after derive.
 
     Each request has exactly id, `fields` and `fixed`. ids must be distinct whole
     numbers from 1 (any such ids, so that an official condition is accepted as it
-    stands); derive replaces them.
+    stands); derive replaces them. With both_lanes, a list of two or more requests
+    must use both lanes 0 and 1.
     """
     keys = {"id", *fields, *fixed}
     added = ", ".join(["id", *fixed])
@@ -306,6 +312,8 @@ def request_list(
             ):
                 return shape
             ids.add(request_id)
+        if both_lanes and len(value) > 1 and {e["lane"] for e in value} != {0, 1}:
+            return "with two or more requests, must include both lanes 0 and 1"
         return None
 
     return rule
@@ -347,3 +355,24 @@ def number_requests(path: str, fixed: Mapping[str, Any]) -> Derive:
         ]
 
     return derive
+
+
+def kept_at(**values: Any) -> tuple[Consistency, Derive]:
+    """(consistency, derive) for top-level fields kept at a fixed value.
+
+    For a field with no stated range that the task needs a value for (no default):
+    derive writes the value, consistency rejects anything else. Mark each path
+    checked_by_consistency so the agent never sets it.
+    """
+    texts = {k: json.dumps(v, sort_keys=True) for k, v in values.items()}
+
+    def consistency(scenario: Mapping[str, Any]) -> str | None:
+        for name, text in texts.items():
+            if json.dumps(scenario.get(name), sort_keys=True) != text:
+                return f"{name} {FIXED}"
+        return None
+
+    def derive(scenario: dict[str, Any]) -> None:
+        scenario.update({k: json.loads(t) for k, t in texts.items()})
+
+    return consistency, derive

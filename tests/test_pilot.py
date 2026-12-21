@@ -527,8 +527,12 @@ def test_default_variants_are_a_and_b(tmp_path: Path) -> None:
 
 
 def test_variant_c_allowed_and_unavailable_tasks_named(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from sim.ranges import UNRESOLVED
+
+    # No real dev task is unresolved since 21 Dec; mark one to test the message.
+    monkeypatch.setitem(UNRESOLVED, "MAT-M15", ["stimulus"])
     argv = ["--models", "p:cheap", "--efforts", "low", "--variants", "C"]
     argv += ["--tasks", "MAT-E01", "MAT-M15", "--out-dir", str(tmp_path), "--dry-run"]
     code = pilot.main(argv, chars=_chars, prices=PRICES, caps=CAPS)

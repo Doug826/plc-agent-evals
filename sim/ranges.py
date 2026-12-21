@@ -33,6 +33,8 @@ from sim.ranges_motion import MOTION, MOTION_UNRESOLVED
 
 __all__ = [
     "RANGES",
+    "AGENT_NOTES",
+    "STUDY_CONVENTIONS",
     "UNRESOLVED",
     "Rule",
     "TaskRanges",
@@ -108,14 +110,64 @@ RANGES.update(MOTION)
 UNRESOLVED: dict[str, list[str]] = {**MATERIAL_UNRESOLVED, **MOTION_UNRESOLVED}
 
 
+# Values that are not in PLCWorld's public specification but were added for this
+# study, so a published copy of these rules can tell them apart from the original
+# published constraints (the PLCWorld authors' condition for publishing, 21 Dec 2026).
+# Besides these, every field kept at the task's default (TaskRanges.kept_fixed()) and
+# every fixed Start scan is also a study convention: the public spec gives it no range.
+# {task_id: {path: source}}.
+_AUTHORS_21_DEC = "suggested by the PLCWorld authors, 21 Dec 2026"
+_MOTION_START_MS = "fixed at 30 ms, the commonest official value; not from the authors (to ask)"
+STUDY_CONVENTIONS: dict[str, dict[str, str]] = {
+    "MAT-H01": {
+        "parameters/a_release_s": _AUTHORS_21_DEC,
+        "parameters/exit_ready_s": _AUTHORS_21_DEC,
+    },
+    "MAT-M15": {"stimulus": _AUTHORS_21_DEC + " (Start pulse at scan 5)"},
+    **{
+        task: {"jobs": _AUTHORS_21_DEC + " (1 to 4 requests; both lanes if more than one)"}
+        for task in ("MOT-H01", "MOT-H02", "MOT-H04", "MOT-H07", "MOT-H09", "MOT-H11")
+    },
+    **{
+        task: {
+            "past_module_count": _AUTHORS_21_DEC + " (fixed at 1)",
+            "start_ms": _MOTION_START_MS,
+        }
+        for task in ("MOT-M07", "MOT-M11", "MOT-M13", "MOT-M16", "MOT-M19")
+    },
+}
+
+
+# What the agent is told about the study conventions it must follow, since the task
+# specification it sees does not state them (shown in the simulate tool's description).
+# Only the conventions themselves: nothing from official conditions or the grader.
+_JOBS_NOTE = "jobs: 1 to 4 requests; with two or more, use both lanes 0 and 1."
+AGENT_NOTES: dict[str, str] = {
+    "MAT-H01": (
+        "parameters/a_release_s must be one of 0, 1, 2, 3, 4, 5 (s); "
+        "parameters/exit_ready_s must be one of 0, 10, 30, 60, 85 (s)."
+    ),
+    "MAT-M15": "The Start pulse is fixed at scan 5 and added for you.",
+    **{
+        task: "start_ms and past_module_count are fixed and filled in for you."
+        for task in ("MOT-M07", "MOT-M11", "MOT-M13", "MOT-M16", "MOT-M19")
+    },
+    **{
+        task: _JOBS_NOTE
+        for task in ("MOT-H01", "MOT-H02", "MOT-H04", "MOT-H07", "MOT-H09", "MOT-H11")
+    },
+}
+
+
 def _not_available(scenario: Mapping[str, Any]) -> str | None:
     return "custom conditions are not available for this task yet"
 
 
 # Fail closed on every unresolved task. Where the unresolved field is in every
 # official condition, check_condition already refuses (missing field, or a varying
-# field without a rule). Where it is optional (MAT-H01), the
-# condition would otherwise run silently on the task's default, so reject it here.
+# field without a rule). Where it is optional, the condition would otherwise run
+# silently on the task's default, so reject it here. (No task is unresolved since
+# the PLCWorld authors' answers of 21 Dec; the mechanism stays for later tasks.)
 # The task's own consistency check comes back when it leaves UNRESOLVED.
 for _task_id in UNRESOLVED:
     RANGES[_task_id] = replace(RANGES[_task_id], consistency=_not_available)

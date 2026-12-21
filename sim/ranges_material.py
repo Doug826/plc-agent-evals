@@ -38,6 +38,14 @@ from sim.range_rules import (
 
 BOOL = one_of(True, False)
 
+# MAT-H01's default cut depth table (its calibration.json), in m per token and hole.
+_MAT_H01_CUT_DEPTHS = {
+    "1": [0.006, 0.006],
+    "2": [0.0055, 0.006],
+    "3": [0.006, 0.0065],
+    "4": [0.006, 0.006],
+}
+
 # ---------- consistency checks ----------
 
 # MAT-E02 / MAT-E08: "D10 | One product; D10=1", so the whole stimulus is fixed: the
@@ -177,18 +185,28 @@ MATERIAL: dict[str, TaskRanges] = {
         },
     ),
     # ---------------------------------------------------------------- MAT-H01
-    # UNRESOLVED (the prompt states no ranges for any of these; the authors' 15 Dec file
-    # extracts no ranges for this task and lists them as review fields, so nothing is
-    # left for C to vary: kept unresolved on 15 Dec):
-    # - parameters/a_feed_speed, parameters/b_feed_speed: no feed speeds given.
-    # - parameters/a_release_s: no release/arrival time given.
-    # - parameters/exit_ready_s: no downstream delay given.
-    # - parameters/probe_speed: no probe speed given.
-    # - parameters/cut_depths/1..4: prompt says only "Depth is the machining depth read
-    #   by a contact probe in integer µm" and "deliver both measured depths in
-    #   [5800,6200] micrometres to the normal outfeed"; that is an acceptance band,
-    #   not a range of cut depths.
-    "MAT-H01": TaskRanges(rules={}),
+    # STUDY CONVENTION (not in the public spec): the prompt states no ranges for this
+    # task. The PLCWorld authors (email of 21 Dec 2026) suggested the discrete values
+    # below for a_release_s and exit_ready_s (all 30 combinations passed their
+    # reference program with everything else at its default) and asked that
+    # probe_speed and cut_depths stay fixed. The feed speeds stay fixed too ("the
+    # other parameters held at their defaults"). Everything else runs at the task's
+    # default; an official condition that writes a kept field out at its default
+    # (calibration.json: feed speeds 0.16 and 0.2 m/s, probe 0.18 m/s, the cut depth
+    # table below) is still accepted.
+    "MAT-H01": TaskRanges(
+        rules={
+            "parameters/a_feed_speed": FixedAtDefault(0.16),
+            "parameters/a_release_s": number_in(0, 1, 2, 3, 4, 5),
+            "parameters/b_feed_speed": FixedAtDefault(0.2),
+            "parameters/cut_depths/1": FixedAtDefault(_MAT_H01_CUT_DEPTHS["1"]),
+            "parameters/cut_depths/2": FixedAtDefault(_MAT_H01_CUT_DEPTHS["2"]),
+            "parameters/cut_depths/3": FixedAtDefault(_MAT_H01_CUT_DEPTHS["3"]),
+            "parameters/cut_depths/4": FixedAtDefault(_MAT_H01_CUT_DEPTHS["4"]),
+            "parameters/exit_ready_s": number_in(0, 10, 30, 60, 85),
+            "parameters/probe_speed": FixedAtDefault(0.18),
+        },
+    ),
     # ---------------------------------------------------------------- MAT-H02
     # Kept fixed at the task's default: parameters/box_arrivals. Prompt: "box_feed level
     # supplies the next arriving box to the workstation at X=2.25"; no arrival times
@@ -285,10 +303,10 @@ MATERIAL: dict[str, TaskRanges] = {
             # prompt: "External acceptance preparation is 0.5/5/38 seconds"
             "parameters/exit_delay": number_in(0.5, 5, 38),
             # prompt: "The three roll targets are 800/1000/700 mm, with the published
-            # permutations."; condition file uses m. The prompt lists no permutations
-            # and states no order constraint (only "The order of A preparation and B
-            # trim is free."), so any order is allowed; MAT-H07-009-2 asks for the
-            # published order constraints to be checked: a question for the authors.
+            # permutations."; condition file uses m. The prompt lists no permutations;
+            # the PLCWorld authors confirmed (21 Dec 2026) that any order of 0.7, 0.8
+            # and 1.0 m is allowed, each length exactly once (all six passed their
+            # reference program).
             "parameters/lengths": numbers_reordered([0.8, 1.0, 0.7]),
             # prompt: "origin_b=200 (or 150) mm"; condition file uses m.
             "parameters/origin_b": number_in(0.2, 0.15),
@@ -394,14 +412,15 @@ MATERIAL: dict[str, TaskRanges] = {
         },
     ),
     # ---------------------------------------------------------------- MAT-M15
-    # UNRESOLVED: stimulus. Its D10 is stated ("Requested count is 2 or 3"), but the
-    # Start pulse scan varies between official conditions and the prompt gives no
-    # start time (only "The evaluation window lasts 7000 scans"). The authors list it
-    # as a review field (keep fixed), but unlike MAT-E01..E08 the task has no default
-    # Start scan, so there is no defensible fixed value. When decided, the rule is
-    # request_stimulus(words(D10=one_of(2, 3)), start=<the chosen scan>).
+    # STUDY CONVENTION (not in the public spec): the Start pulse scan varies between
+    # official conditions and the prompt gives no start time (only "The evaluation
+    # window lasts 7000 scans"). The PLCWorld authors (email of 21 Dec 2026)
+    # suggested X10 high at scan 5 and low at scan 6 (their reference passed all
+    # eight runs over four Start timings and both batch sizes), so Start is fixed at
+    # scan 5. The request word D10 is stated: "Requested count is 2 or 3".
     "MAT-M15": TaskRanges(
         rules={
+            "stimulus": request_stimulus(words(D10=one_of(2, 3)), start=5),
             # prompt: "feed ON admits and advances one product at a time at 300-500
             # mm/s"; condition file uses m/s.
             "parameters/belt_speed": number(0.3, 0.5),
@@ -413,6 +432,7 @@ MATERIAL: dict[str, TaskRanges] = {
             "parameters/return_one": BOOL,
         },
         consistency=_mat_m15_one_disturbance,
+        derive=add_start_pulse(5),
     ),
     # ---------------------------------------------------------------- MAT-M17
     "MAT-M17": TaskRanges(
@@ -449,17 +469,4 @@ MATERIAL: dict[str, TaskRanges] = {
     ),
 }
 
-MATERIAL_UNRESOLVED: dict[str, list[str]] = {
-    "MAT-H01": [
-        "parameters/a_feed_speed",
-        "parameters/a_release_s",
-        "parameters/b_feed_speed",
-        "parameters/cut_depths/1",
-        "parameters/cut_depths/2",
-        "parameters/cut_depths/3",
-        "parameters/cut_depths/4",
-        "parameters/exit_ready_s",
-        "parameters/probe_speed",
-    ],
-    "MAT-M15": ["stimulus"],
-}
+MATERIAL_UNRESOLVED: dict[str, list[str]] = {}

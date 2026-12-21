@@ -142,8 +142,12 @@ def _add_public_task(root: Path, task_id: str) -> None:
 
 
 @pytest.fixture
-def plcworld_c(fake_plcworld: Path) -> Path:
-    """fake_plcworld plus a fake evaluator for MAT-E01 and a public prompt for MAT-E02."""
+def plcworld_c(fake_plcworld: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """fake_plcworld plus a fake evaluator for MAT-E01 and a public prompt for MAT-E02.
+
+    UNRESOLVED_TASK is marked unresolved here: since 21 Dec no real task is, but the
+    fail-closed path must keep working for any task added to UNRESOLVED later."""
+    monkeypatch.setitem(UNRESOLVED, UNRESOLVED_TASK, ["stimulus"])
     ev = fake_plcworld / "evaluator"
     officials = [_official(0, 0.10, 3), _official(1, 0.20, 7)]
     rows = [{"id": "MAT-E01", "backend": "priority", "conditions": len(officials)}]
@@ -578,3 +582,18 @@ def test_parallel_simulate_calls_cannot_exceed_the_cap(plcworld_c: Path) -> None
     statuses = sorted(r["status"] for r in _sim_returns(messages))
     assert statuses == ["ran", "refused", "refused"]
     assert len(simulator.calls) == 1 and record.simulate_calls == 1
+
+
+def test_tool_description_states_study_conventions() -> None:
+    from sim.ranges import AGENT_NOTES, STUDY_CONVENTIONS
+
+    assert set(AGENT_NOTES) == set(STUDY_CONVENTIONS)
+    for task_id, note in AGENT_NOTES.items():
+        assert note in simulate_description(task_id), task_id
+    text = simulate_description("MAT-H01")
+    assert "a_release_s must be one of 0, 1, 2, 3, 4, 5" in text
+    assert "exit_ready_s must be one of 0, 10, 30, 60, 85" in text
+    assert "scan 5" in simulate_description("MAT-M15")
+    for task_id in ("MOT-H01", "MOT-H02", "MOT-H04", "MOT-H07", "MOT-H09", "MOT-H11"):
+        assert "1 to 4 requests" in simulate_description(task_id), task_id
+    assert "set for this study" not in simulate_description("MAT-E01")

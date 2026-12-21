@@ -25,6 +25,8 @@ from sim.range_rules import (
     Derive,
     Rule,
     TaskRanges,
+    checked_by_consistency,
+    kept_at,
     number,
     number_in,
     number_requests,
@@ -41,6 +43,22 @@ def _mot_e12_retract_only(scenario: Mapping[str, Any]) -> str | None:
     return None
 
 
+# start_ms and past_module_count for MOT-M07, M11, M13, M16 and M19: STUDY
+# CONVENTION (not in the public spec, which gives no range for either; both vary
+# between official conditions, and these tasks' planar and spatial plants read both
+# with no default, so a value must be chosen).
+# - past_module_count is fixed at 1, as the PLCWorld authors suggested (email of
+#   21 Dec 2026; their reference passed with initial counts 0, 1, 3 and 6, and in
+#   MOT-M16 a positive count also separates past completions from this one).
+# - start_ms is fixed at 30 ms. The authors have not commented on it yet (to ask).
+#   30 ms is the value most official conditions use (four of five per task; the
+#   fifth uses 100) and the shared motion plant's default when start_ms is absent
+#   (motion/runtime/dependencies/plant.py, not these tasks' own plants). It is never
+#   settable or shown to the agent, so it gives C nothing about the hidden conditions.
+_M_KEPT, _M_KEPT_DERIVE = kept_at(start_ms=30, past_module_count=1)
+_M_KEPT_RULES = {"past_module_count": checked_by_consistency, "start_ms": checked_by_consistency}
+
+
 # ---------- requests ("jobs") of the hard motion tasks ----------
 #
 # Each prompt's "Request and response ranges" table gives per-request ranges ("Per-
@@ -50,15 +68,16 @@ def _mot_e12_retract_only(scenario: Mapping[str, Any]) -> str | None:
 # many requests there are. id and record are kept fixed (decision of 10 Dec, which the
 # authors also advise): derive numbers the requests 1, 2, ... and sets record to null.
 #
-# Number of requests: no stated domain (the prompts say only "For each independently
-# incoming request" and "All including future requests"; the authors' file gives no
-# length). The bounds below are not taken from any official condition: at least one
-# request, and at most _MAX_JOBS, the widest count checked to run without an
-# infrastructure error on every one of these tasks (15 Dec, real runs with counts
-# 1, 3, 5, 6 and 8). An open question for the authors.
+# Number of requests: STUDY CONVENTION (not in the public spec, which states no
+# maximum; the prompts say only "For each independently incoming request" and "All
+# including future requests"). The PLCWorld authors (email of 21 Dec 2026) suggested
+# one to four requests per condition for the main experiment, and that a condition
+# with more than one request includes both lanes. In their reference checks 15 of 21
+# four-request conditions passed and none of 53 eight-request ones did; larger
+# workloads are left for a separate stress test.
 
 _MIN_JOBS = 1
-_MAX_JOBS = 8
+_MAX_JOBS = 4
 
 
 def _jobs(
@@ -81,7 +100,9 @@ def _jobs(
         fields["cancel_after_ms"] = number(0, 0, integer=True)
         fixed["record"] = None
     return (
-        request_list(fields, min_requests=_MIN_JOBS, max_requests=_MAX_JOBS, fixed=fixed),
+        request_list(
+            fields, min_requests=_MIN_JOBS, max_requests=_MAX_JOBS, fixed=fixed, both_lanes=True
+        ),
         number_requests("jobs", fixed),
     )
 
@@ -315,18 +336,14 @@ MOTION: dict[str, TaskRanges] = {
         },
     ),
     # ---------------------------------------------------------------- MOT-M07
-    # UNRESOLVED: start_ms and past_module_count. The prompt gives no range for the
-    # request start time or the past completion count ("D95 is an unscaled count").
-    # The authors (15 Dec) list both as review fields (keep fixed), but
-    # past_module_count is in every official condition with a different value and the
-    # task has no default for it, so there is no defensible fixed value (same for
-    # MOT-M11, M13, M16, M19).
+    # start_ms and past_module_count: kept fixed (study convention, see _M_KEPT above).
     # Request domains ("request domains / first | [240, 255]") are the listed values,
     # not intervals: the authors' file keeps the motion backend's listed initial and
     # request domains as discrete choices (source ids on each line; same for MOT-M11,
     # M13, M16, M19, as initial/a and MOT-M19 request/lane already were).
     "MOT-M07": TaskRanges(
         rules={
+            **_M_KEPT_RULES,
             # prompt "operating ranges": "sensor mark range | [60, 90]"
             "mark": number(60, 90, integer=True),
             # prompt "operating ranges": "module duration range ms | [200, 500]"
@@ -344,11 +361,14 @@ MOTION: dict[str, TaskRanges] = {
             # prompt "operating ranges": "request domains / second | [560, 580]"
             "request/second": number_in(560, 580),  # discrete (MOT-M07-022-2)
         },
+        consistency=_M_KEPT,
+        derive=_M_KEPT_DERIVE,
     ),
     # ---------------------------------------------------------------- MOT-M11
-    # UNRESOLVED: start_ms and past_module_count (no range in the prompt; see MOT-M07).
+    # start_ms and past_module_count: kept fixed (study convention, see _M_KEPT above).
     "MOT-M11": TaskRanges(
         rules={
+            **_M_KEPT_RULES,
             # prompt "Initial state ranges": "initial position domains / a | [0, 2]".
             # Read as the listed values 0 and 2 (b and c are "[0]", a one-value list);
             # if Doug reads it as the interval 0..2, use number(0, 2) instead.
@@ -370,11 +390,14 @@ MOTION: dict[str, TaskRanges] = {
             # prompt "operating ranges": "request domains / second | [160, 180]"
             "request/second": number_in(160, 180),  # discrete (MOT-M11-022-2)
         },
+        consistency=_M_KEPT,
+        derive=_M_KEPT_DERIVE,
     ),
     # ---------------------------------------------------------------- MOT-M13
-    # UNRESOLVED: start_ms and past_module_count (no range in the prompt; see MOT-M07).
+    # start_ms and past_module_count: kept fixed (study convention, see _M_KEPT above).
     "MOT-M13": TaskRanges(
         rules={
+            **_M_KEPT_RULES,
             # prompt "Initial state ranges": "initial position domains / a | [0, 2]"
             # (read as the values 0 and 2; see MOT-M11)
             "initial/a": number_in(0, 2),
@@ -394,12 +417,16 @@ MOTION: dict[str, TaskRanges] = {
             # prompt "operating ranges": "request domains / target | [290, 300]"
             "request/target": number_in(290, 300),  # discrete (MOT-M13-024-2)
         },
+        consistency=_M_KEPT,
+        derive=_M_KEPT_DERIVE,
     ),
     # ---------------------------------------------------------------- MOT-M16
-    # UNRESOLVED: start_ms and past_module_count. Prompt: "D95 completion count
-    # including past, and initial D95>0 is not this completion"; no range is given.
+    # start_ms and past_module_count: kept fixed (study convention, see _M_KEPT above).
+    # Prompt: "D95 completion count including past, and initial D95>0 is not this
+    # completion"; no range is given.
     "MOT-M16": TaskRanges(
         rules={
+            **_M_KEPT_RULES,
             # prompt "Initial state ranges": "initial position domains / a | [0, 2]"
             # (read as the values 0 and 2; see MOT-M11)
             "initial/a": number_in(0, 2),
@@ -415,11 +442,14 @@ MOTION: dict[str, TaskRanges] = {
             # prompt "operating ranges": "request domains / target | [200, 210]"
             "request/target": number_in(200, 210),  # discrete (MOT-M16-022-2)
         },
+        consistency=_M_KEPT,
+        derive=_M_KEPT_DERIVE,
     ),
     # ---------------------------------------------------------------- MOT-M19
-    # UNRESOLVED: start_ms and past_module_count (no range in the prompt; see MOT-M07).
+    # start_ms and past_module_count: kept fixed (study convention, see _M_KEPT above).
     "MOT-M19": TaskRanges(
         rules={
+            **_M_KEPT_RULES,
             # prompt "operating ranges": "sensor mark range | [60, 90]"
             "mark": number(60, 90, integer=True),
             # prompt "operating ranges": "module duration range ms | [200, 500]"
@@ -437,6 +467,8 @@ MOTION: dict[str, TaskRanges] = {
             # prompt "operating ranges": "request domains / second | [400, 420]"
             "request/second": number_in(400, 420),  # discrete (MOT-M19-025-2)
         },
+        consistency=_M_KEPT,
+        derive=_M_KEPT_DERIVE,
     ),
     # ---------------------------------------------------------------- MOT-M20
     "MOT-M20": TaskRanges(
@@ -459,10 +491,4 @@ MOTION: dict[str, TaskRanges] = {
     ),
 }
 
-MOTION_UNRESOLVED: dict[str, list[str]] = {
-    "MOT-M07": ["past_module_count", "start_ms"],
-    "MOT-M11": ["past_module_count", "start_ms"],
-    "MOT-M13": ["past_module_count", "start_ms"],
-    "MOT-M16": ["past_module_count", "start_ms"],
-    "MOT-M19": ["past_module_count", "start_ms"],
-}
+MOTION_UNRESOLVED: dict[str, list[str]] = {}

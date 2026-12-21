@@ -193,6 +193,9 @@ def test_jobs_rule_bounds_each_request(task_id: str) -> None:
         assert all(j["record"] is None for j in built)
     for name, (lo, hi) in _JOB_BOUNDS[task_id].items():
         for value in (lo, hi):
+            if name == "lane":  # two requests must use both lanes, so check one alone
+                assert rule(_jobs(task_id, {**low, name: value})) is None, (name, value)
+                continue
             assert rule(_jobs(task_id, {**low, name: value}, high)) is None, (name, value)
         for value in (lo - 1, hi + 1, lo + 0.5 if lo < hi else lo - 0.5, str(lo), None, True):
             problem = rule(_jobs(task_id, {**low, name: value}, high))
@@ -230,12 +233,20 @@ def test_motion_request_domains_are_the_listed_values(task_id: str) -> None:
 
 
 @pytest.mark.parametrize("task_id", sorted(_JOB_BOUNDS))
-def test_jobs_count_is_capped_not_taken_from_officials(task_id: str) -> None:
+def test_jobs_count_is_one_to_four_with_both_lanes(task_id: str) -> None:
+    """Authors' convention of 21 Dec: 1 to 4 requests; with more than one, both lanes."""
     rule = RANGES[task_id].rules["jobs"]
     low = _low_job(task_id)
-    for count in range(1, 9):
-        assert rule(_jobs(task_id, *[low] * count)) is None, count
-    assert rule(_jobs(task_id)) and rule(_jobs(task_id, *[low] * 9))
+    other = {**low, "lane": 1 - low["lane"]}
+    assert rule(_jobs(task_id, low)) is None
+    assert rule(_jobs(task_id, other)) is None  # one request may use either lane
+    for count in range(2, 5):
+        mixed = [low if i % 2 == 0 else other for i in range(count)]
+        assert rule(_jobs(task_id, *mixed)) is None, count
+        problem = rule(_jobs(task_id, *[low] * count))
+        assert problem and "both lanes" in problem, count
+    assert rule(_jobs(task_id))
+    assert rule(_jobs(task_id, *[low, other] * 2, low))  # 5 requests
 
 
 def test_jobs_derive_puts_each_lane_in_arrival_order() -> None:
@@ -395,6 +406,32 @@ _KEPT_FIXED_DIFFERS = {
     "MAT-H05": ("parameters/insert_arrivals",),
     "MAT-H06": ("parameters/splice_axis_speed",),
     "MAT-H07": ("parameters/core_arrivals",),
+    "MAT-H01": (
+        "parameters/cut_depths/1",
+        "parameters/cut_depths/2",
+        "parameters/cut_depths/3",
+        "parameters/cut_depths/4",
+        "parameters/probe_speed",
+    ),
+}
+
+# Fields kept at a value no official condition uses (study conventions of 21 Dec):
+# every official is rejected as it stands, and must be accepted, and rebuild, once
+# the convention value is put in.
+_MOTION_KEPT = {"start_ms": 30, "past_module_count": 1}
+
+
+def _m15_start_at_5(official: dict[str, Any]) -> dict[str, Any]:
+    stimulus = official["stimulus"]
+    return {**official, "stimulus": [stimulus[0], *start_pulse(5)]}
+
+
+_SET_TO_CONVENTION: dict[str, Any] = {
+    "MAT-M15": _m15_start_at_5,
+    **{
+        task: (lambda official: {**official, **_MOTION_KEPT})
+        for task in ("MOT-M07", "MOT-M11", "MOT-M13", "MOT-M16", "MOT-M19")
+    },
 }
 
 
@@ -433,6 +470,11 @@ def test_rebuilding_each_official_from_its_values_gives_it_back(task_id: str) ->
     accepted = 0
     for official in guard._official_scenarios(PLCWORLD, task_id):
         as_neutral = {**official, "id": guard.NEUTRAL_ID}
+        if task_id in _SET_TO_CONVENTION:
+            with pytest.raises(guard.ConditionRejected):
+                guard.check_condition(task_id, as_neutral, config=config)
+            official = _SET_TO_CONVENTION[task_id](official)
+            as_neutral = {**official, "id": guard.NEUTRAL_ID}
         if task_id in _KEPT_FIXED_DIFFERS and _differs_from_fixed(task_id, official):
             with pytest.raises(guard.ConditionRejected) as rejected:
                 guard.check_condition(task_id, as_neutral, config=config)
@@ -457,15 +499,19 @@ def test_rebuilding_each_official_from_its_values_gives_it_back(task_id: str) ->
     assert accepted > 0
 
 
-def _differs_from_fixed(task_id: str, official: dict[str, Any]) -> bool:
-    """True if the official's kept-fixed field differs from what build_condition fills:
-    a Start scan other than the default 3, or a FixedAtDefault field it rejects."""
-    path = _KEPT_FIXED_DIFFERS[task_id][0]
-    if not _has(official, path):
-        return False
-    if path == "parameters/start_scan":
-        return _get(official, path) != 3
-    return RANGES[task_id].rules[path](_get(official, path)) is not None
+def _differs_from_fixed(task_id: str, official: dict[str, Any]) -> str | None:
+    """The first kept-fixed field of the official that differs from what build_condition
+    fills (a Start scan other than the default 3, or a FixedAtDefault field it
+    rejects), or None."""
+    paths = _KEPT_FIXED_DIFFERS[task_id]
+    if paths[0] == "parameters/start_scan":
+        if _has(official, paths[0]) and _get(official, paths[0]) != 3:
+            return paths[0]
+        return None
+    for path in paths:
+        if _has(official, path) and RANGES[task_id].rules[path](_get(official, path)):
+            return path
+    return None
 
 
 def test_unresolved_tasks_have_no_rule_for_their_unresolved_fields() -> None:
@@ -664,6 +710,59 @@ _UNLOCKED: dict[str, dict[str, Any]] = {
     },
     "MOT-H09": {**_responses(*_RESPONSES_H02, "s3_2"), "jobs": _requests(250000)},
     "MOT-H11": {**_responses(*_RESPONSES_H02, "s4_2"), "jobs": _requests(70000)},
+    # Unlocked on 21 Dec with the PLCWorld authors' conventions.
+    "MAT-H01": {"parameters/a_release_s": 2, "parameters/exit_ready_s": 30},
+    "MAT-M15": {
+        "parameters/belt_speed": 0.4,
+        "parameters/dispatch_speed": 0.25,
+        "parameters/partial_entry": False,
+        "parameters/return_one": True,
+        "stimulus": [{"scan": 0, "set": {"D10": 3}}],
+    },
+    "MOT-M07": {
+        "mark": 75,
+        "module_duration_ms": 350,
+        **_responses("a", "b", "c"),
+        "request/depth": 35,
+        "request/first": 240,
+        "request/reach": 80,
+        "request/second": 560,
+    },
+    "MOT-M11": {
+        "initial/a": 2,
+        "mark": 70,
+        "module_duration_ms": 300,
+        **_responses("a", "b", "c"),
+        "request/depth1": 45,
+        "request/depth2": 60,
+        "request/first": 105,
+        "request/second": 160,
+    },
+    "MOT-M13": {
+        "initial/a": 0,
+        "mark": 80,
+        "module_duration_ms": 400,
+        **_responses("a", "b", "c", "d"),
+        "request/angle": 25,
+        "request/receive": 40,
+        "request/target": 300,
+    },
+    "MOT-M16": {
+        "initial/a": 2,
+        "mark": 65,
+        "module_duration_ms": 250,
+        **_responses("a", "b"),
+        "request/depth": 80,
+        "request/target": 200,
+    },
+    "MOT-M19": {
+        "mark": 90,
+        "module_duration_ms": 450,
+        **_responses("a", "b", "c", "d"),
+        "request/first": 195,
+        "request/lane": 100,
+        "request/second": 400,
+    },
 }
 
 
@@ -671,15 +770,8 @@ def test_unlocked_tasks_are_simulatable() -> None:
     dev = json.loads(Path("tasks/split-v1.json").read_text())["dev"]
     for task_id in _UNLOCKED:
         assert task_id in dev and task_id in RANGES and task_id not in UNRESOLVED, task_id
-    assert sorted(t for t in dev if t in UNRESOLVED) == [
-        "MAT-H01",
-        "MAT-M15",
-        "MOT-M07",
-        "MOT-M11",
-        "MOT-M13",
-        "MOT-M16",
-        "MOT-M19",
-    ]
+    assert UNRESOLVED == {}
+    assert sorted(t for t in dev if t not in RANGES) == []
 
 
 @pytest.mark.integration
@@ -741,3 +833,112 @@ def test_odd_job_count_runs_without_infra_error() -> None:
     result = run("MOT-H01", built, program, config=config)
     assert result.status == "ok" and result.infra_reason is None
     assert guard.filter_for_agent(result)["status"] == "ran"
+
+
+# ---------- conventions agreed with the PLCWorld authors on 21 Dec ----------
+
+
+def test_mat_h01_release_and_exit_take_only_the_listed_values() -> None:
+    rules = RANGES["MAT-H01"].rules
+    for value in (0, 1, 2, 3, 4, 5, 5.0):
+        assert rules["parameters/a_release_s"](value) is None, value
+    for value in (-1, 0.5, 6, "1", True, None):
+        assert rules["parameters/a_release_s"](value), value
+    for value in (0, 10, 30, 60, 85):
+        assert rules["parameters/exit_ready_s"](value) is None, value
+    for value in (5, 20, 86, 100):
+        assert rules["parameters/exit_ready_s"](value), value
+    assert RANGES["MAT-H01"].kept_fixed() == [
+        "parameters/a_feed_speed",
+        "parameters/b_feed_speed",
+        "parameters/cut_depths/1",
+        "parameters/cut_depths/2",
+        "parameters/cut_depths/3",
+        "parameters/cut_depths/4",
+        "parameters/probe_speed",
+    ]
+
+
+@pytest.mark.integration
+@needs_plcworld
+def test_mat_h01_kept_values_are_its_calibration_defaults() -> None:
+    """Each kept field accepts exactly the task's calibration.json default."""
+    assert PLCWORLD is not None
+    tasks = PLCWORLD / "evaluator" / "common" / "groups" / "hard" / "runtime" / "tasks"
+    path = tasks / "mat_h01_dual_machine_tending_v1" / "calibration.json"
+    calibration = json.loads(path.read_text())
+    rules = RANGES["MAT-H01"].rules
+    for name in ("a_feed_speed", "b_feed_speed", "probe_speed"):
+        assert rules[f"parameters/{name}"](calibration[name]) is None, name
+        assert rules[f"parameters/{name}"](calibration[name] + 0.01), name
+    for token, depths in calibration["cut_depths"].items():
+        assert rules[f"parameters/cut_depths/{token}"](depths) is None, token
+        assert rules[f"parameters/cut_depths/{token}"]([0.006, 0.0061]), token
+
+
+def test_mat_m15_start_is_fixed_at_scan_5() -> None:
+    ranges = RANGES["MAT-M15"]
+    rule = ranges.rules["stimulus"]
+    assert ranges.derive is not None
+    for count in (2, 3):
+        scenario: dict[str, Any] = {"stimulus": [{"scan": 0, "set": {"D10": count}}]}
+        ranges.derive(scenario)
+        assert scenario["stimulus"][1:] == start_pulse(5)
+        assert rule(scenario["stimulus"]) is None
+    assert rule([{"scan": 0, "set": {"D10": 4}}, *start_pulse(5)])
+    assert rule([{"scan": 0, "set": {"D10": 2}}, *start_pulse(3)])
+
+
+@pytest.mark.parametrize("task_id", ["MOT-M07", "MOT-M11", "MOT-M13", "MOT-M16", "MOT-M19"])
+def test_motion_medium_start_and_past_count_are_kept_fixed(task_id: str) -> None:
+    ranges = RANGES[task_id]
+    assert ranges.derive is not None and ranges.consistency is not None
+    assert "start_ms" not in ranges.settable()
+    assert "past_module_count" not in ranges.settable()
+    scenario: dict[str, Any] = {"start_ms": 100, "past_module_count": 6}
+    ranges.derive(scenario)
+    assert scenario == {"start_ms": 30, "past_module_count": 1}
+    assert ranges.consistency(scenario) is None
+    for changed in ({"start_ms": 100}, {"past_module_count": 0}, {"past_module_count": True}):
+        problem = ranges.consistency({**scenario, **changed})
+        assert problem and FIXED in problem, changed
+
+
+def test_study_conventions_name_real_rules() -> None:
+    from sim.ranges import STUDY_CONVENTIONS
+
+    assert set(STUDY_CONVENTIONS) == {
+        "MAT-H01", "MAT-M15", "MOT-H01", "MOT-H02", "MOT-H04", "MOT-H07", "MOT-H09",
+        "MOT-H11", "MOT-M07", "MOT-M11", "MOT-M13", "MOT-M16", "MOT-M19",
+    }  # fmt: skip
+    for task_id, paths in STUDY_CONVENTIONS.items():
+        for path, source in paths.items():
+            assert path in RANGES[task_id].rules, (task_id, path)
+            assert source, (task_id, path)
+
+
+_CONVENTION_RUNS = ["MAT-H01", "MAT-M15", "MOT-M07", "MOT-M16", "MOT-H11"]
+
+
+@pytest.mark.integration
+@needs_plcworld
+@pytest.mark.parametrize("task_id", _CONVENTION_RUNS)
+def test_convention_condition_runs_in_the_real_evaluator(task_id: str) -> None:
+    """A condition built under the 21 Dec conventions runs without an infrastructure
+    error (MOT-H11 with four requests on both lanes, the new maximum)."""
+    assert PLCWORLD is not None
+    config = _config()
+    values = dict(_UNLOCKED[task_id])
+    if task_id == "MOT-H11":
+        first, second = values["jobs"]
+        values["jobs"] = [
+            first,
+            second,
+            {**first, "arrival_ms": 3000},
+            {**second, "arrival_ms": 4000},
+        ]
+    built = guard.build_condition(task_id, values, config=config)
+    guard.check_condition(task_id, built, config=config)
+    program = (PLCWORLD / "submissions" / "gpt-5.5" / "repeat-01" / f"{task_id}.st").read_text()
+    result = run(task_id, built, program, config=config)
+    assert result.status == "ok", result
