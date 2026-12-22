@@ -149,9 +149,13 @@ class RunRecord(BaseModel):
     simulate_log: list[SimulateCall] = Field(default_factory=list)
     # tested_conditions cross-checked against the simulate calls that ran:
     tested_conditions_unparsed: list[str] = Field(default_factory=list)  # not a JSON object
-    tested_conditions_not_simulated: list[str] = Field(default_factory=list)  # no such run
+    # listed but never passed to simulate at all:
+    tested_conditions_not_simulated: list[str] = Field(default_factory=list)
+    # listed, passed to simulate, but did not run (rejected or could_not_run);
+    # counted apart, not a mismatch (since v5):
+    tested_conditions_did_not_run: list[str] = Field(default_factory=list)
     simulated_not_listed: int = 0  # distinct conditions run but not listed
-    tested_conditions_match: bool | None = None  # C: all three of the above are empty/zero
+    tested_conditions_match: bool | None = None  # C: unparsed, not_simulated, not_listed empty/zero
 
 
 class ConditionGrade(BaseModel):

@@ -583,6 +583,7 @@ class GroupSummary:
     mean_simulate_rejected: float | None = None
     runs_simulation_unavailable: int | None = None  # task had no usable ranges
     runs_tested_conditions_mismatch: int | None = None  # tested_conditions vs calls made
+    runs_listing_unrun: int | None = None  # listed a call that did not run (v5 on)
 
 
 def _mean(values: Sequence[float]) -> float:
@@ -673,6 +674,9 @@ def summarize(
                 runs_tested_conditions_mismatch=(
                     sum(r.tested_conditions_match is False for r in rs) if is_c else None
                 ),
+                runs_listing_unrun=(
+                    sum(bool(r.tested_conditions_did_not_run) for r in rs) if is_c else None
+                ),
             )
         )
     return out
@@ -746,18 +750,22 @@ def render_simulate(summaries: Sequence[GroupSummary]) -> list[str]:
         "Counted calls are those that ran or that the guard rejected. Runs without "
         "simulation are on tasks without usable ranges (none in sim/ranges.py at present); they "
         "still ran, with every simulate call answered 'not available'. A mismatch is a "
-        "run whose tested_conditions do not match the conditions it simulated.",
+        "run whose tested_conditions list a condition never passed to simulate, cannot be "
+        "read, or leave out one that ran. Listing a call that was rejected or could not run "
+        "is counted apart (records before v5 counted it as a mismatch).",
         "",
         "| model | effort | var | runs | mean simulate calls | mean rejected "
-        "| runs without simulation | tested_conditions mismatches |",
-        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |",
+        "| runs without simulation | tested_conditions mismatches "
+        "| runs listing a call that did not run |",
+        "| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for s in rows:
         lines.append(
             f"| {s.model} | {s.effort or '-'} | {s.variant} | {s.runs} "
             f"| {_num(s.mean_simulate_calls, '.2f')} | {_num(s.mean_simulate_rejected, '.2f')} "
             f"| {_num(s.runs_simulation_unavailable, 'd')} "
-            f"| {_num(s.runs_tested_conditions_mismatch, 'd')} |"
+            f"| {_num(s.runs_tested_conditions_mismatch, 'd')} "
+            f"| {_num(s.runs_listing_unrun, 'd')} |"
         )
     return lines
 

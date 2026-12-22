@@ -311,6 +311,19 @@ def test_in_range_condition_gets_filtered_result(plcworld_c: Path) -> None:
     assert record.tested_conditions_match is True
 
 
+def test_listing_a_refused_condition_is_still_a_mismatch(plcworld_c: Path) -> None:
+    """Only rejected and could_not_run calls count as tried; a call refused over the
+    cap was never tried."""
+    caps = AgentCaps(8, 2, 1000, None, max_simulate_calls=1)
+    tested = [json.dumps(IN_RANGE), json.dumps(OUT_OF_RANGE)]
+    record, _ = _run_c(
+        plcworld_c, _script([IN_RANGE, OUT_OF_RANGE], tested), caps=caps, simulator=FakeSimulator()
+    )
+    assert record.simulate_refused == 1
+    assert record.tested_conditions_not_simulated == [tested[1]]
+    assert record.tested_conditions_match is False
+
+
 def test_result_never_shows_grader_side_fields(plcworld_c: Path) -> None:
     simulator = FakeSimulator(success=False)
     record, messages = _run_c(plcworld_c, _script([IN_RANGE]), simulator=simulator)
@@ -427,7 +440,8 @@ def test_simulator_infra_error_is_recorded_and_not_counted(plcworld_c: Path, inf
     assert all(c.reason for c in record.simulate_log)  # recorded, never shown
     for word in SECRET_WORDS:
         assert word not in _visible_text(messages)
-    assert record.tested_conditions_not_simulated  # could_not_run gave no result
+    # could_not_run gave no result: listed apart, not as a condition never tried
+    assert record.tested_conditions_did_not_run and not record.tested_conditions_not_simulated
 
 
 def test_guard_setup_error_marks_run_without_simulation(fake_plcworld: Path) -> None:
@@ -475,16 +489,28 @@ def test_tested_conditions_cross_check(plcworld_c: Path) -> None:
     tested = [
         json.dumps({START: 5, GRIP: 0.15}),  # simulated (key order does not matter)
         json.dumps(other),  # never simulated
-        json.dumps(OUT_OF_RANGE),  # rejected, so not tested
+        json.dumps(OUT_OF_RANGE),  # rejected: tried but did not run
         "grip 0.15 s, start at scan 5",  # not JSON
     ]
     record, _ = _run_c(
         plcworld_c, _script([IN_RANGE, OUT_OF_RANGE], tested), simulator=FakeSimulator()
     )
     assert record.tested_conditions_unparsed == [tested[3]]
-    assert record.tested_conditions_not_simulated == [tested[1], tested[2]]
+    assert record.tested_conditions_not_simulated == [tested[1]]
+    assert record.tested_conditions_did_not_run == [tested[2]]
     assert record.simulated_not_listed == 0
     assert record.tested_conditions_match is False
+
+
+def test_listing_a_rejected_condition_is_not_a_mismatch(plcworld_c: Path) -> None:
+    """B vs C seed 1 at v4 (run 21 Dec): all 23 'not simulated' entries were rejected attempts."""
+    tested = [json.dumps(IN_RANGE), json.dumps(OUT_OF_RANGE)]
+    record, _ = _run_c(
+        plcworld_c, _script([IN_RANGE, OUT_OF_RANGE], tested), simulator=FakeSimulator()
+    )
+    assert record.tested_conditions_did_not_run == [tested[1]]
+    assert record.tested_conditions_not_simulated == []
+    assert record.tested_conditions_match is True
 
 
 def test_simulated_but_not_listed(plcworld_c: Path) -> None:
@@ -520,7 +546,7 @@ def test_tool_description_lists_settable_fields_only(plcworld_c: Path) -> None:
     assert "not available" in simulate_description("NO-SUCH-TASK")
 
 
-def test_c_sees_both_tools_and_prompt_v4(plcworld_c: Path) -> None:
+def test_c_sees_both_tools_and_prompt_v5(plcworld_c: Path) -> None:
     seen: list[AgentInfo] = []
 
     def model_fn(messages: list[ModelMessage], info: AgentInfo) -> ModelResponse:
@@ -532,7 +558,7 @@ def test_c_sees_both_tools_and_prompt_v4(plcworld_c: Path) -> None:
     assert names == {CHECK_TOOL, SIMULATE_TOOL}
     sim_tool = next(t for t in seen[0].function_tools if t.name == SIMULATE_TOOL)
     assert sim_tool.description == simulate_description("MAT-E01")
-    assert record.prompt_version == "v4"
+    assert record.prompt_version == "v5"
     text = _visible_text(messages)
     assert "Simulation tool" in text and "at most 3 times" in text
     assert "I/O event summary" in text and "Scans count from 0" in text
@@ -550,7 +576,9 @@ def test_a_and_b_prompt_content_unchanged_from_v2(plcworld_c: Path) -> None:
         v2 = assemble(task, variant, CAPS, schema, tools, version="v2")
         v3 = assemble(task, variant, CAPS, schema, tools, version="v3")
         v4 = assemble(task, variant, CAPS, schema, tools, version="v4")
-        assert v2.system == v3.system == v4.system and v2.user == v3.user == v4.user
+        v5 = assemble(task, variant, CAPS, schema, tools, version="v5")
+        assert v2.system == v3.system == v4.system == v5.system
+        assert v2.user == v3.user == v4.user == v5.user
         assert SIMULATE_TOOL not in tools
 
 
@@ -560,7 +588,7 @@ def test_prompt_hash_differs_for_c(plcworld_c: Path) -> None:
     b, _ = run_agent(
         "B", "MAT-E01", model, seed=1, caps=CAPS, plcworld_dir=plcworld_c, checker=FakeChecker()
     )
-    assert c.prompt_hash != b.prompt_hash and b.prompt_version == "v4"
+    assert c.prompt_hash != b.prompt_hash and b.prompt_version == "v5"
 
 
 def test_b_unchanged_has_no_simulate(plcworld_c: Path) -> None:
@@ -660,3 +688,36 @@ def test_tool_description_states_study_conventions() -> None:
     for task_id in ("MOT-H01", "MOT-H02", "MOT-H04", "MOT-H07", "MOT-H09", "MOT-H11"):
         assert "1 to 4 requests" in simulate_description(task_id), task_id
     assert "set for this study" not in simulate_description("MAT-E01")
+
+
+def test_stimulus_shape_is_shown_for_request_word_tasks() -> None:
+    """B vs C seed 1 at v4 (run 21 Dec): 12 of C's 32 rejected calls had the stimulus
+    in the wrong shape."""
+    text = simulate_description("MAT-M15")
+    assert '[{"scan": 0, "set": {"D10": <value>}}]' in text
+    assert "Start pulse is added for you" in text
+    assert '"stimulus" is a list' not in simulate_description("MOT-E14")
+    assert '"D14": <value>' in simulate_description("MAT-M05")
+
+
+def test_stimulus_rejection_names_the_registers() -> None:
+    from sim.ranges import RANGES
+
+    problem = RANGES["MAT-M15"].rules["stimulus"]({"D10": 2})
+    assert problem and '"D10": <value>' in problem
+
+
+def test_every_stimulus_example_names_registers_and_is_shown() -> None:
+    from sim.range_rules import stimulus_example
+    from sim.ranges import RANGES
+
+    shown = []
+    for task_id, ranges in RANGES.items():
+        rule = ranges.rules.get("stimulus")
+        example = stimulus_example(rule) if rule is not None else None
+        if example is None:
+            continue
+        shown.append(task_id)
+        assert "{...}" not in example and '"D10": <value>' in example, task_id
+        assert example in simulate_description(task_id), task_id
+    assert sorted(shown) == ["MAT-E03", "MAT-M01", "MAT-M05", "MAT-M06", "MAT-M15"]

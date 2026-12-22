@@ -64,6 +64,7 @@ from agent.prompt import AssembledPrompt, assemble
 from agent.public_inputs import load_public_task
 from agent.repo import dataset_version, git_commit, git_dirty
 from sim import guard
+from sim.range_rules import stimulus_example
 from sim.ranges import AGENT_NOTES, RANGES, UNRESOLVED
 
 Checker = Callable[[str, str], sim.CheckResult]  # (task_id, program) -> result
@@ -241,8 +242,15 @@ def simulate_description(task_id: str) -> str:
     note = ""
     if simulation_available(task_id):
         fields = ", ".join(RANGES[task_id].settable())
+        stimulus = RANGES[task_id].rules.get("stimulus")
+        example = stimulus_example(stimulus) if stimulus is not None else None
+        if example is not None:
+            note += (
+                f'\n"stimulus" is a list with one entry giving the request words at scan 0: '
+                f"{example}. The Start pulse is added for you."
+            )
         if task_id in AGENT_NOTES:
-            note = (
+            note += (
                 "\nNot stated in the specification, so set for this study: " + AGENT_NOTES[task_id]
             )
     else:
@@ -582,9 +590,11 @@ def _cross_check(
     tested_conditions_match is None when the agent wrote no answer of its own.
     """
     accepted = {_canonical(c.values) for c in sims if c.outcome == "ran"}
+    attempted = {_canonical(c.values) for c in sims if c.outcome in ("rejected", "could_not_run")}
     listed: set[str] = set()
     unparsed: list[str] = []
     not_simulated: list[str] = []
+    listed_did_not_run: list[str] = []
     entries = final.tested_conditions if final is not None and not from_last_check else []
     for entry in entries:
         try:
@@ -596,13 +606,18 @@ def _cross_check(
             continue
         key = _canonical(parsed)
         listed.add(key)
-        if key not in accepted:
+        if key in accepted:
+            continue
+        if key in attempted:  # a call that did not run (rejected or could_not_run): counted apart
+            listed_did_not_run.append(entry[:500])
+        else:
             not_simulated.append(entry[:500])
     not_listed = len(accepted - listed)
     own_answer = final is not None and not from_last_check
     return {
         "tested_conditions_unparsed": unparsed,
         "tested_conditions_not_simulated": not_simulated,
+        "tested_conditions_did_not_run": listed_did_not_run,
         "simulated_not_listed": not_listed,
         "tested_conditions_match": (
             (not unparsed and not not_simulated and not_listed == 0) if own_answer else None
