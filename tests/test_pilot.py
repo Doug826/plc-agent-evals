@@ -557,6 +557,7 @@ def test_c_summary_has_simulate_table() -> None:
     (s,) = pilot.summarize([record], [], {"MAT-E01": 3})
     assert s.mean_simulate_calls == 2 and s.mean_simulate_rejected == 1
     assert s.runs_tested_conditions_mismatch == 1 and s.runs_simulation_unavailable == 0
+    assert s.runs_listing_unrun == 0
     assert "## Simulate (C)" in pilot.render_summary([s], CAPS)
 
 

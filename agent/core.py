@@ -590,7 +590,7 @@ def _cross_check(
     tested_conditions_match is None when the agent wrote no answer of its own.
     """
     accepted = {_canonical(c.values) for c in sims if c.outcome == "ran"}
-    attempted = {_canonical(c.values) for c in sims}
+    attempted = {_canonical(c.values) for c in sims if c.outcome in ("rejected", "could_not_run")}
     listed: set[str] = set()
     unparsed: list[str] = []
     not_simulated: list[str] = []

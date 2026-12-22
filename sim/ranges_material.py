@@ -89,7 +89,7 @@ def _mat_m05_request(value: Any) -> str | None:
     return _MAT_M05_WORDS(value) or _mat_m05_two_of_each(value)
 
 
-setattr(_mat_m05_request, "registers", ("D10", "D11", "D12", "D13", "D14"))  # noqa: B010
+setattr(_mat_m05_request, "registers", getattr(_MAT_M05_WORDS, "registers"))  # noqa: B009, B010
 
 
 def _mat_m15_one_disturbance(scenario: Mapping[str, Any]) -> str | None:

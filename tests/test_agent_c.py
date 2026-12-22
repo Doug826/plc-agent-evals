@@ -311,6 +311,19 @@ def test_in_range_condition_gets_filtered_result(plcworld_c: Path) -> None:
     assert record.tested_conditions_match is True
 
 
+def test_listing_a_refused_condition_is_still_a_mismatch(plcworld_c: Path) -> None:
+    """Only rejected and could_not_run calls count as tried; a call refused over the
+    cap was never tried."""
+    caps = AgentCaps(8, 2, 1000, None, max_simulate_calls=1)
+    tested = [json.dumps(IN_RANGE), json.dumps(OUT_OF_RANGE)]
+    record, _ = _run_c(
+        plcworld_c, _script([IN_RANGE, OUT_OF_RANGE], tested), caps=caps, simulator=FakeSimulator()
+    )
+    assert record.simulate_refused == 1
+    assert record.tested_conditions_not_simulated == [tested[1]]
+    assert record.tested_conditions_match is False
+
+
 def test_result_never_shows_grader_side_fields(plcworld_c: Path) -> None:
     simulator = FakeSimulator(success=False)
     record, messages = _run_c(plcworld_c, _script([IN_RANGE]), simulator=simulator)
@@ -490,7 +503,7 @@ def test_tested_conditions_cross_check(plcworld_c: Path) -> None:
 
 
 def test_listing_a_rejected_condition_is_not_a_mismatch(plcworld_c: Path) -> None:
-    """Seed 1 of 21 Dec: all 23 'not simulated' entries were rejected attempts."""
+    """B vs C seed 1 at v4 (run 21 Dec): all 23 'not simulated' entries were rejected attempts."""
     tested = [json.dumps(IN_RANGE), json.dumps(OUT_OF_RANGE)]
     record, _ = _run_c(
         plcworld_c, _script([IN_RANGE, OUT_OF_RANGE], tested), simulator=FakeSimulator()
@@ -678,7 +691,8 @@ def test_tool_description_states_study_conventions() -> None:
 
 
 def test_stimulus_shape_is_shown_for_request_word_tasks() -> None:
-    """Seed 1 of 21 Dec: 12 of C's 32 rejected calls had the stimulus in the wrong shape."""
+    """B vs C seed 1 at v4 (run 21 Dec): 12 of C's 32 rejected calls had the stimulus
+    in the wrong shape."""
     text = simulate_description("MAT-M15")
     assert '[{"scan": 0, "set": {"D10": <value>}}]' in text
     assert "Start pulse is added for you" in text
@@ -691,3 +705,19 @@ def test_stimulus_rejection_names_the_registers() -> None:
 
     problem = RANGES["MAT-M15"].rules["stimulus"]({"D10": 2})
     assert problem and '"D10": <value>' in problem
+
+
+def test_every_stimulus_example_names_registers_and_is_shown() -> None:
+    from sim.range_rules import stimulus_example
+    from sim.ranges import RANGES
+
+    shown = []
+    for task_id, ranges in RANGES.items():
+        rule = ranges.rules.get("stimulus")
+        example = stimulus_example(rule) if rule is not None else None
+        if example is None:
+            continue
+        shown.append(task_id)
+        assert "{...}" not in example and '"D10": <value>' in example, task_id
+        assert example in simulate_description(task_id), task_id
+    assert sorted(shown) == ["MAT-E03", "MAT-M01", "MAT-M05", "MAT-M06", "MAT-M15"]
