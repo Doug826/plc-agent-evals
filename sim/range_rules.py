@@ -162,7 +162,10 @@ def numbers_reordered(values: Sequence[float]) -> Rule:
 
 
 def words(**rules: Rule) -> Rule:
-    """A {register: value} object with exactly these registers, each within its rule."""
+    """A {register: value} object with exactly these registers, each within its rule.
+
+    The rule carries the register names as its `registers` attribute, for the
+    stimulus example in the simulate tool's description."""
     message = "must set exactly: " + ", ".join(rules)
 
     def rule(value: Any) -> str | None:
@@ -174,7 +177,15 @@ def words(**rules: Rule) -> Rule:
                 return f"{name} {problem}"
         return None
 
+    setattr(rule, "registers", tuple(rules))  # noqa: B010 (closures take no annotations)
     return rule
+
+
+def stimulus_example(rule: Rule) -> str | None:
+    """The stimulus shape for the simulate tool's description, or None if `rule` is
+    not a request_stimulus rule."""
+    example = getattr(rule, "example", None)
+    return example if isinstance(example, str) else None
 
 
 # Stimulus for the material tasks: request words at scan 0, then one Start pulse on
@@ -192,8 +203,14 @@ def start_pulse(start: int) -> list[dict[str, Any]]:
 
 
 def request_stimulus(request: Rule, *, start: int) -> Rule:
-    """Rule for the whole stimulus list, after derive has added the Start pulse."""
-    message = 'must be [{"scan": 0, "set": {request words}}]; the Start pulse is added for you'
+    """Rule for the whole stimulus list, after derive has added the Start pulse.
+
+    The rule carries `example`, the shape with this task's request registers, which
+    the simulate tool's description and the rejection message both show."""
+    registers = getattr(request, "registers", ())
+    shape = "{" + ", ".join(f'"{r}": <value>' for r in registers) + "}" if registers else "{...}"
+    example = f'[{{"scan": 0, "set": {shape}}}]'
+    message = f"must be a list with one entry, {example}; the Start pulse is added for you"
 
     def rule(value: Any) -> str | None:
         if not isinstance(value, list) or len(value) != 3:
@@ -210,6 +227,7 @@ def request_stimulus(request: Rule, *, start: int) -> Rule:
             return message
         return None
 
+    setattr(rule, "example", example)  # noqa: B010
     return rule
 
 

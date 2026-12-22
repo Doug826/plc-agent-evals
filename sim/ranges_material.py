@@ -76,15 +76,20 @@ def _mat_m05_two_of_each(request: Any) -> str | None:
     return None
 
 
+_MAT_M05_WORDS = words(
+    D10=one_of(4),  # prompt: "D10=4"
+    D11=one_of(0, 1),
+    D12=one_of(0, 1),
+    D13=one_of(0, 1),
+    D14=one_of(0, 1),
+)
+
+
 def _mat_m05_request(value: Any) -> str | None:
-    problem = words(
-        D10=one_of(4),  # prompt: "D10=4"
-        D11=one_of(0, 1),
-        D12=one_of(0, 1),
-        D13=one_of(0, 1),
-        D14=one_of(0, 1),
-    )(value)
-    return problem or _mat_m05_two_of_each(value)
+    return _MAT_M05_WORDS(value) or _mat_m05_two_of_each(value)
+
+
+setattr(_mat_m05_request, "registers", ("D10", "D11", "D12", "D13", "D14"))  # noqa: B010
 
 
 def _mat_m15_one_disturbance(scenario: Mapping[str, Any]) -> str | None:
