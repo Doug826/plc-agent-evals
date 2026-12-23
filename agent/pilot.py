@@ -412,23 +412,42 @@ def append_jsonl(path: Path, text: str) -> None:
         f.write(text + "\n")
 
 
+def is_quota_error(record: RunRecord) -> bool:
+    """The provider refused a request for exhausted quota, credit or billing (OpenAI's
+    HTTP 429 insufficient_quota, Anthropic's low credit balance): not the model's fault,
+    and waiting or retrying won't help."""
+    return record.status == "model_error" and "ModelQuotaExceededError" in (record.error or "")
+
+
+class QuotaExhausted(Exception):
+    """run_plan stopped because the provider's quota or credit ran out."""
+
+
 def attempts_left(run: PlannedRun, records: Sequence[RunRecord]) -> int:
-    """0 if done (a non-model-error record exists, or two model errors); else 1 or 2."""
-    mine = [r for r in records if record_key(r) == run.key()]
+    """0 if done (a non-model-error record exists, or two model errors); else 1 or 2.
+
+    Quota errors are not attempts: the run was cut short by billing, not by the model,
+    so it is run again once credit is added (seeds 2 and 3 of 22 Dec were lost this
+    way). Its cost, if any, still counts towards the spend stop."""
+    mine = [r for r in records if record_key(r) == run.key() and not is_quota_error(r)]
     if any(r.status != "model_error" for r in mine):
         return 0
     return max(0, 2 - len(mine))
 
 
 def chosen_records(plan: Sequence[PlannedRun], records: Sequence[RunRecord]) -> list[RunRecord]:
-    """One record per planned run: the last that is not a model error, else the last."""
+    """One record per planned run: the last that is not a model error, else the last
+    that is not a quota error; a run with only quota errors is left out."""
     out: list[RunRecord] = []
     for run in plan:
         mine = [r for r in records if record_key(r) == run.key()]
         if not mine:
             continue
         good = [r for r in mine if r.status != "model_error"]
-        out.append((good or mine)[-1])
+        real = [r for r in mine if not is_quota_error(r)]
+        picked = good or real
+        if picked:  # a run with only quota errors never really ran: left out, like unrun ones
+            out.append(picked[-1])
     return out
 
 
@@ -467,7 +486,10 @@ def run_plan(
     max_usd: Decimal,
     log: Callable[[str], None] = print,
 ) -> list[RunRecord]:
-    """Run every planned run not yet recorded. Returns all records in runs_path."""
+    """Run every planned run not yet recorded. Returns all records in runs_path.
+
+    Raises QuotaExhausted at the first quota error: every later run would fail the
+    same way, and their records would read as model failures."""
     records = read_runs(runs_path)
     planned_keys = {p.key() for p in plan}
     for i, planned in enumerate(plan, 1):
@@ -497,6 +519,12 @@ def run_plan(
             )
             for warning in record.settings_warnings:
                 log(f"    settings warning: {warning}")
+            if is_quota_error(record):
+                raise QuotaExhausted(
+                    f"Stopping: {planned.model}'s provider refused the request for exhausted "
+                    "quota or credit. Add credit, then run the same command again: it "
+                    "resumes, and runs stopped by this are run again."
+                )
             if record.status != "model_error":
                 break
     return records
@@ -980,7 +1008,12 @@ def main(
 
         configure_logfire()
         runner = default_runner(caps, args.out_dir)
-    records = run_plan(plan, runs_path, runner, max_usd)
+    try:
+        records = run_plan(plan, runs_path, runner, max_usd)
+    except QuotaExhausted as stop:
+        print(stop)
+        print("Not grading or summarising: the results would be incomplete.")
+        return 4
     chosen = chosen_records(plan, records)
 
     if grader is None:

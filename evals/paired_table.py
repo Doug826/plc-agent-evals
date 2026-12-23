@@ -53,8 +53,10 @@ def load(out_dirs: Sequence[Path]) -> Loaded:
 
 
 def select_records(runs: Sequence[RunRecord]) -> list[RunRecord]:
-    """One record per model, effort, variant, task and seed, as agent.pilot.chosen_records:
-    the last that is not a model_error, else the last. Order follows first appearance."""
+    """One record per model, effort, variant, task and seed: the last that is not a
+    model_error, else the last (agent.pilot.chosen_records also leaves out a run with
+    only quota errors; here such a run is a model_error and counted as infrastructure).
+    Order follows first appearance."""
     groups: dict[tuple[object, ...], list[RunRecord]] = {}
     for r in runs:
         groups.setdefault((*record_key(r), r.dataset_version), []).append(r)
