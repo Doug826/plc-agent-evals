@@ -412,6 +412,61 @@ def test_quota_errors_from_an_old_sweep_do_not_use_up_attempts(tmp_path: Path) -
     assert len(runner.calls) == 1
 
 
+def _quota(record: RunRecord) -> RunRecord:
+    return record.model_copy(
+        update={"status": "model_error", "error": "ModelQuotaExceededError (HTTP 429)"}
+    )
+
+
+def test_quota_error_text_matches_what_run_agent_records() -> None:
+    """Guards against a pydantic_ai rename silently turning the quota stop off."""
+    from pydantic_ai.exceptions import ModelHTTPError, ModelQuotaExceededError
+
+    from agent.core import _error_text  # pyright: ignore[reportPrivateUsage]
+
+    exc = ModelHTTPError.for_category(ModelQuotaExceededError, status_code=429, model_name="m")
+    record = fake_record(status="model_error", program=None)
+    assert pilot.is_quota_error(record.model_copy(update={"error": _error_text(exc)}))
+
+
+def test_quota_mixed_with_ordinary_model_errors() -> None:
+    plan = pilot.make_plan(["p:cheap"], ["low"], ["A"], ["MAT-E01"], 1)
+    (run,) = plan
+    error = fake_record(status="model_error", program=None)
+    quota = _quota(fake_record(program=None))
+    assert pilot.attempts_left(run, [error, quota]) == 1
+    assert pilot.chosen_records(plan, [error, quota]) == [error]
+    assert pilot.attempts_left(run, [error, quota, error]) == 0
+    assert pilot.attempts_left(run, [quota, quota]) == 2
+    assert pilot.chosen_records(plan, [quota, quota]) == []  # never really ran
+
+
+def test_quota_on_the_retry_also_stops(tmp_path: Path) -> None:
+    plan = pilot.make_plan(["p:cheap"], ["low"], ["A"], ["MAT-E01", "MOT-E03"], 1)
+    runner = FakeRunner(["model_error", "quota"])
+    with pytest.raises(pilot.QuotaExhausted):
+        pilot.run_plan(plan, tmp_path / "runs.jsonl", runner, Decimal(100), log=lambda s: None)
+    assert len(runner.calls) == 2
+
+
+def test_spend_stop_does_not_grade_a_quota_only_run(tmp_path: Path) -> None:
+    plan = pilot.make_plan(["p:cheap"], ["low"], ["A"], ["MAT-E01", "MOT-E03"], 1)
+    runs = tmp_path / "runs.jsonl"
+    pilot.append_jsonl(runs, fake_record(cost="9").model_dump_json())
+    pilot.append_jsonl(runs, _quota(fake_record(task="MOT-E03", program=None)).model_dump_json())
+    records = pilot.run_plan(plan, runs, FakeRunner(), Decimal(8), log=lambda s: None)
+    assert [r.task_id for r in pilot.chosen_records(plan, records)] == ["MAT-E01"]
+
+
+def test_main_stops_on_quota_without_grading(tmp_path: Path) -> None:
+    grader = FakeGrader()
+    assert _main(tmp_path, runner=FakeRunner(["ok", "quota"]), grader=grader) == 4
+    assert grader.calls == []
+    assert not (tmp_path / "grades.jsonl").exists() and not (tmp_path / "summary.md").exists()
+    assert _main(tmp_path, grader=grader) == 0  # resumes once credit is back
+    assert (tmp_path / "summary.md").exists()
+
+
 def test_other_failures_are_not_retried(tmp_path: Path) -> None:
     plan = pilot.make_plan(["p:cheap"], ["low"], ["A"], ["MAT-E01"], 1)
     runner = FakeRunner(["output_error"])
