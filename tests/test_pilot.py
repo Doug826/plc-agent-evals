@@ -117,6 +117,8 @@ class FakeRunner:
     def __call__(self, run: pilot.PlannedRun) -> tuple[RunRecord, list[Any]]:
         self.calls.append(run)
         status = self.statuses.pop(0) if self.statuses else "ok"
+        quota = status == "quota"
+        status = "model_error" if quota else status
         record = fake_record(
             model=run.model,
             effort=run.effort,
@@ -126,6 +128,8 @@ class FakeRunner:
             status=status,
             program=None if status == "model_error" else GOOD,
         )
+        if quota:
+            record = record.model_copy(update={"error": "ModelQuotaExceededError (HTTP 429)"})
         return record, []
 
 
@@ -380,6 +384,32 @@ def test_model_error_then_ok_on_restart(tmp_path: Path) -> None:
     assert len(runner.calls) == 1
     (chosen,) = pilot.chosen_records(plan, records)
     assert chosen.status == "ok"
+
+
+def test_quota_error_stops_the_sweep_and_is_rerun_later(tmp_path: Path) -> None:
+    """22 Dec: credit ran out in seed 2, and 298 runs were recorded as model errors."""
+    plan = pilot.make_plan(["p:cheap"], ["low"], ["A"], ["MAT-E01", "MOT-E03", "MAT-E02"], 1)
+    runs = tmp_path / "runs.jsonl"
+    runner = FakeRunner(["ok", "quota"])
+    with pytest.raises(pilot.QuotaExhausted):
+        pilot.run_plan(plan, runs, runner, Decimal(100), log=lambda s: None)
+    assert len(runner.calls) == 2  # stopped at the first quota error, no retry
+    runner = FakeRunner()
+    records = pilot.run_plan(plan, runs, runner, Decimal(100), log=lambda s: None)
+    assert [r.task_id for r in runner.calls] == ["MOT-E03", "MAT-E02"]  # rerun, then on
+    assert [r.status for r in pilot.chosen_records(plan, records)] == ["ok"] * 3
+
+
+def test_quota_errors_from_an_old_sweep_do_not_use_up_attempts(tmp_path: Path) -> None:
+    plan = pilot.make_plan(["p:cheap"], ["low"], ["A"], ["MAT-E01"], 1)
+    runs = tmp_path / "runs.jsonl"
+    old = fake_record(status="model_error", program=None)
+    old = old.model_copy(update={"error": "ModelQuotaExceededError (HTTP 429)"})
+    pilot.append_jsonl(runs, old.model_dump_json())
+    pilot.append_jsonl(runs, old.model_copy(update={"run_id": "b" * 32}).model_dump_json())
+    runner = FakeRunner(["ok"])
+    pilot.run_plan(plan, runs, runner, Decimal(100), log=lambda s: None)
+    assert len(runner.calls) == 1
 
 
 def test_other_failures_are_not_retried(tmp_path: Path) -> None:
